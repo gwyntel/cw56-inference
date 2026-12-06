@@ -160,6 +160,30 @@ in
       source = ../tailscale/authkey;
     };
 
+  # One-time key: delete /etc/tailscale/authkey after the first successful
+  # join (a used one-time key is dead server-side; deleting the live file is
+  # a second layer). Runs on every boot; the file is re-created by activation
+  # and deleted again, so it never sits on disk outside boot.
+  systemd.services.tailscale-authkey-cleanup = lib.mkIf (builtins.pathExists ../tailscale/authkey) {
+    description = "Delete one-time Tailscale auth key after first successful join";
+    after = [ "tailscale-autoconnect.service" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "tailscale-authkey-cleanup" ''
+        for i in 1 2 3 4 5 6; do
+          if ${pkgs.tailscale}/bin/tailscale status >/dev/null 2>&1; then
+            ${pkgs.coreutils}/bin/rm -f /etc/tailscale/authkey
+            exit 0
+          fi
+          ${pkgs.coreutils}/bin/sleep 5
+        done
+        exit 1
+      '';
+    };
+  };
+
   ############ 模型:首啟下載(未烘入 ISO,因快閃盤 28.7G < 50G) ############
   systemd.services.model-download = {
     description = "Download Qwen4-35B-A3B + nomic-embed GGUFs on first boot";
