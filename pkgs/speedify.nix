@@ -31,7 +31,8 @@ stdenv.mkDerivation rec {
   nativeBuildInputs = [ dpkg autoPatchelfHook makeWrapper ];
 
   # 守護行程所連之庫(libnetfilter_conntrack 及其 libnfnetlink、libmnl)
-  buildInputs = [ libnetfilter_conntrack libnfnetlink libmnl ];
+  # 加 stdenv.cc.cc.lib:兩執行檔皆連 libgcc_s.so.1,autoPatchelf 須之
+  buildInputs = [ libnetfilter_conntrack libnfnetlink libmnl stdenv.cc.cc.lib ];
 
   unpackPhase = ''
     dpkg-deb -x "$src" .
