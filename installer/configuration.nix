@@ -18,6 +18,10 @@
   # btrfs 須於安裝介質可用(條帶卷之建立與掛載)
   boot.initrd.supportedFilesystems = [ "btrfs" ];
 
+  # 壓縮等級降之:預設 zstd -19 於 4G 之建機上觸 OOM 而見 mksquashfs 被殺;
+  # zstd -6 記憶體足而 ISO 僅略大,建機 4G 可成。
+  isoImage.squashfsCompression = "zstd -Xcompression-level 6";
+
   environment.systemPackages = with pkgs; [
     gptfdisk      # sgdisk
     dosfstools    # mkfs.vfat
