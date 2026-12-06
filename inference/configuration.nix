@@ -56,6 +56,7 @@ let
   '';
 
   # Speedify 黏合 VPN:取官方 .deb 包之(專有軟體,見 pkgs/speedify.nix)
+  # 僅允此一專有包,不開全部 allowUnfree
   speedify = pkgs.callPackage ../pkgs/speedify.nix { };
 
   # Speedify 守護行程之起停(仿其 .deb 之 SpeedifyStartup/Shutdown.sh)
@@ -80,6 +81,9 @@ let
   '';
 in
 {
+  # 僅允 Speedify 此一專有包(其餘 unfree 仍禁)
+  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "speedify" ];
+
   ############ 基礎 ############
   networking.hostName = hostName;
   networking.networkmanager.enable = true;  # 四口 i226 皆 DHCP,路由度量自排

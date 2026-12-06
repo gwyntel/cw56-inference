@@ -2,6 +2,9 @@
 { config, pkgs, inference, ... }:
 
 {
+  # 僅允 Speedify 此一專有包(推理閉環含之)
+  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "speedify" ];
+
   # 推理閉環烘入 ISO 商店,離線可裝
   system.extraDependencies = [ inference.config.system.build.toplevel ];
 
