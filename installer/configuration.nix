@@ -12,11 +12,13 @@
   boot.initrd.availableKernelModules = [
     "nvme" "sd_mod" "ahci" "usb_storage" "uas" "xhci_pci" "igc"
   ];
+  # btrfs 須於安裝介質可用(條帶卷之建立與掛載)
+  boot.initrd.supportedFilesystems = [ "btrfs" ];
 
   environment.systemPackages = with pkgs; [
     gptfdisk      # sgdisk
     dosfstools    # mkfs.vfat
-    e2fsprogs     # mkfs.ext4
+    btrfs-progs   # mkfs.btrfs, btrfs 子卷
     efibootmgr
     util-linux    # lsblk, blkid, partx, mount, umount
     gawk          # awk

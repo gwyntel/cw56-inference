@@ -1,14 +1,83 @@
 # CW56-58 推理盒:裸機 Vulkan 加速 CPU 推理(llama.cpp + Vega iGPU)。
+# 實機:64G RAM,兩枚同型 1T NVMe 條帶化(RAID 0,btrfs)約 2T。
+# 模型:Qwen4-35B-A3B(Q4_K_M,主模型,聊天) + nomic-embed-text-v1.5(Q4_K_M,嵌入,熱備)。
 { config, pkgs, lib, ... }:
 
 let
   # 可調之參(主人在此易之即可,無須深讀全檔)
   hostName = "cw56-inference";   # 主機名(待主人確認)
-  modelDir = "/var/lib/models";  # 模型所在(NVMe 第二盤)
-  kvCtx = 8192;                  # 上下文長度,定 KV 快取之大小(RAM 32G 之預設)
+  modelDir = "/var/lib/models";  # 模型所在(條帶卷之 @models 子卷)
+  kvCtx = 16384;                 # 上下文長度,定 KV 快取之大小(RAM 64G 之預設)
   gpuLayers = 99;                # 卸載至 iGPU 之層數(99 = 盡可能全卸)
-  llamaPort = 8080;              # 推理服務之埠(僅 tailnet 可達)
+  llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
+  embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
+
+  # 模型(Q4_K_M,皆 4-bit;來源為 Hugging Face GGUF,首啟下載):
+  #   Qwen4-35B-A3B Q4_K_M:三片,共 32,897,838,496 位元組(30.6 GiB)。
+  #     來源 ggml-org/Qwen4-35B-A3B-GGUF(官方 ggml-org,llama.cpp 團隊)。
+  #     實測大於 21G 之理論估值,因詞表嵌入、注意力、輸出層等以高精度存之。
+  #   nomic-embed-text-v1.5 Q4_K_M:單片,84,106,624 位元組(84.1 MB)。
+  #     來源 nomic-ai/nomic-embed-text-v1.5-GGUF(官方 nomic-ai)。
+  # 烘入規則:僅當快閃盤 >= 50G 時方烘入 ISO;現候選盤 28.7G,故首啟下載。
+  qwenModel = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf";
+  nomicModel = "nomic-embed-text-v1.5.Q4_K_M.gguf";
+  bakeModels = false;  # 候選快閃盤 28.7G < 50G,故不烘入,首啟下載
+
+  llamaVulkan = pkgs.llama-cpp.override { vulkanSupport = true; };
+
+  # 首啟下載模型(4 個檔案,驗大小,斷點續傳;已齊則即退)。
+  # 須直連網際網路(LAN 之 DHCP,非經 Speedify)。
+  modelDownload = pkgs.writeShellScript "model-download" ''
+    set -euo pipefail
+    MODEL_DIR="${modelDir}"
+    BASE_QWEN="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main"
+    BASE_NOMIC="https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main"
+    CURL="${pkgs.curl}/bin/curl"
+    mkdir -p "$MODEL_DIR"
+    download() { # $1=網址 $2=目的 $3=預期位元組
+      local url="$1" dest="$2" want="$3" tmp="$dest.part"
+      if [ -f "$dest" ] && [ "$(${pkgs.coreutils}/bin/stat -c %s "$dest")" = "$want" ]; then
+        echo "have $dest ($want bytes)"
+        return 0
+      fi
+      echo "downloading $dest ($want bytes)..."
+      "$CURL" -L --fail --retry 3 -C - -o "$tmp" "$url"
+      got="$(${pkgs.coreutils}/bin/stat -c %s "$tmp")"
+      [ "$got" = "$want" ] || { echo "size mismatch for $dest: got $got, want $want"; exit 1; }
+      ${pkgs.coreutils}/bin/mv "$tmp" "$dest"
+      chown llama:llama "$dest"
+    }
+    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" 10948032
+    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" 27989660224
+    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" 4897230240
+    download "$BASE_NOMIC/${nomicModel}" "$MODEL_DIR/${nomicModel}" 84106624
+    echo "all models present in $MODEL_DIR"
+  '';
+
+  # Speedify 黏合 VPN:取官方 .deb 包之(專有軟體,見 pkgs/speedify.nix)
+  speedify = pkgs.callPackage ../pkgs/speedify.nix { };
+
+  # Speedify 守護行程之起停(仿其 .deb 之 SpeedifyStartup/Shutdown.sh)
+  speedifyStart = pkgs.writeShellScript "speedify-start" ''
+    set -euo pipefail
+    mkdir -p /var/lib/speedify/logs /var/lib/speedify/.keys
+    ln -sf ${speedify}/share/speedify/cacert.pem /var/lib/speedify/cacert.pem
+    ln -sf ${speedify}/share/speedify/default.conf /var/lib/speedify/default.conf
+    cd /var/lib/speedify
+    pkill -f "speedify -d" || true
+    sleep 1
+    ${speedify}/share/speedify/speedify -d logs -k .keys &
+  '';
+  speedifyStop = pkgs.writeShellScript "speedify-stop" ''
+    set -euo pipefail
+    cd /var/lib/speedify
+    ${speedify}/bin/speedify_cli daemon exit || true
+    sleep 1
+    pkill -f "speedify -d" || true
+    sleep 1
+    pkill -9 -f "speedify -d" || true
+  '';
 in
 {
   ############ 基礎 ############
@@ -24,21 +93,32 @@ in
   # 序列埠並留觀察(實機無礙)
   boot.kernelParams = [ "console=tty0" "console=ttyS0,115200n8" ];
 
-  # 檔案系統:以標籤定位(安裝器已標 nixos / ESP / models)
+  # Speedify 所需核心模組:tcp_bbr(其啟動腳本所載)、tun(隧道介面)
+  boot.kernelModules = [ "tcp_bbr" "tun" ];
+  # Speedify 跨多介面選路,故關反向路徑過濾(其 DisableRpFilter.sh 之意)
+  boot.kernel.sysctl."net.ipv4.conf.all.rp_filter" = 0;
+  boot.kernel.sysctl."net.ipv4.conf.default.rp_filter" = 0;
+
+  # btrfs 須於 initrd 可用,否則條帶根掛不上
+  boot.initrd.supportedFilesystems = [ "btrfs" ];
+  boot.supportedFilesystems = [ "btrfs" ];
+
+  # 檔案系統:條帶卷(標 nixos)之子卷 @ 為根,@models 為模型;ESP 獨立於條帶之外
   fileSystems."/" = {
     device = "/dev/disk/by-label/nixos";
-    fsType = "ext4";
+    fsType = "btrfs";
+    options = [ "subvol=@" ];
   };
   fileSystems."/boot" = {
     device = "/dev/disk/by-label/ESP";
     fsType = "vfat";
     options = [ "fmask=0077" "dmask=0077" ];
   };
-  # 模型盤(NVMe 第二盤);nofail 使單盤之機亦能啟動(模型目錄空置而已)
+  # 模型子卷;重裝時安裝器留 @models,故模型跨重裝不失
   fileSystems."${modelDir}" = {
-    device = "/dev/disk/by-label/models";
-    fsType = "ext4";
-    options = [ "nofail" ];
+    device = "/dev/disk/by-label/nixos";
+    fsType = "btrfs";
+    options = [ "subvol=@models" "nofail" ];
   };
 
   # 實機所需固件(Vega iGPU、i226 皆需)
@@ -76,12 +156,26 @@ in
       source = ../tailscale/authkey;
     };
 
+  ############ 模型:首啟下載(未烘入 ISO,因快閃盤 28.7G < 50G) ############
+  systemd.services.model-download = {
+    description = "Download Qwen4-35B-A3B + nomic-embed GGUFs on first boot";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = modelDownload;
+    };
+  };
+
   ############ 推理:llama.cpp(Vulkan) ############
   # llama.cpp b9190(Vulkan 後端,GGML_VULKAN),由源編譯(快取無此變體)
-  # KV 快取置於 /var/cache/llama-cpp,即 NVMe 第一盤之根分區
+  # KV 快取置於 /var/cache/llama-cpp,即條帶卷之根子卷
   services.llama-cpp = {
     enable = true;
-    package = pkgs.llama-cpp.override { vulkanSupport = true; };
+    package = llamaVulkan;
+    model = "${modelDir}/${qwenModel}";
     modelsDir = modelDir;
     host = llamaHost;
     port = llamaPort;
@@ -102,24 +196,81 @@ in
     extraGroups = [ "video" "render" ];
     description = "llama.cpp server (Vulkan)";
   };
-  systemd.services.llama-cpp.serviceConfig = {
-    DynamicUser = lib.mkForce false;
-    User = "llama";
-    Group = "llama";
-    MemoryDenyWriteExecute = lib.mkForce false;
+  systemd.services.llama-cpp = {
+    after = [ "model-download.service" ];
+    requires = [ "model-download.service" ];
+    serviceConfig = {
+      DynamicUser = lib.mkForce false;
+      User = "llama";
+      Group = "llama";
+      MemoryDenyWriteExecute = lib.mkForce false;
+    };
+  };
+
+  # 嵌入:第二 llama-server 實例,nomic Q4_K_M,常駐(熱備),僅供嵌入端點
+  # 端點:POST http://cw56-inference:8081/v1/embeddings(亦 /embedding)
+  systemd.services.llama-embeddings = {
+    description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "model-download.service" "network-online.target" ];
+    requires = [ "model-download.service" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192";
+      User = "llama";
+      Group = "llama";
+      DynamicUser = false;
+      MemoryDenyWriteExecute = false;
+      Restart = "always";
+      RestartSec = "5";
+      WorkingDirectory = modelDir;
+    };
   };
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ llamaPort ];
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ llamaPort embedPort ];
 
-  ############ 燈:雙 Blynclight 顯本機之態 ############
+  ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
+  # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
+  # 登入為裝後之步:首啟後以 speedify_cli activationcode 取連結,
+  # 主人於瀏覽器開之即登入;再以 speedify_cli startupconnect on 使開機自連。
+  # 登入態存於 /var/lib/speedify/.keys,跨重啟不失。
+  environment.systemPackages = [ speedify ];
+
+  systemd.services.speedify = {
+    description = "Speedify bonding VPN daemon";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "forking";
+      ExecStart = speedifyStart;
+      ExecStop = speedifyStop;
+      Restart = "on-failure";
+      RestartSec = "5";
+      TimeoutStartSec = "30";
+      TimeoutStopSec = "30";
+      StateDirectory = "speedify";
+      WorkingDirectory = "/var/lib/speedify";
+    };
+  };
+
+  ############ 燈:一盞 Blynclight 顯 Speedify 之態 ############
+  # 燈一留於 clockie 作車充狀態燈,本盒不碰;本盒僅燈二(Speedify 專用)。
+  # 燈號(待主人確認):
+  #   綠恆亮 = 已連線,2+ 條鏈路啟用,網際網路通
+  #   藍恆亮 = 已連線,1 條鏈路啟用,網際網路通
+  #   琥珀恆亮 = 已連線但網際網路不通,或帳戶超量(OVERLIMIT)
+  #   琥珀閃爍 = 連線中(connecting / auto-connecting / logging in)
+  #   紅恆亮 = 未連線(logged out / disconnecting / unknown),或守護行程無回應
+  #   燈滅 = 燈未接上,或寫入 HID 失敗
   # Embrava Blynclight Standard (2c0d:000c)、Plus (2c0d:0010) 及 Mini (21a7:1018)
-  # 編號符號連結:/dev/blynclight0、/dev/blynclight1(依 hidraw 之序)
+  # 編號符號連結:/dev/blynclight0(依 hidraw 之序)
   users.groups.blynclight = { };
   users.users.blynclight = {
     isSystemUser = true;
     group = "blynclight";
-    description = "Blynclight local status daemon";
+    description = "Blynclight device group (status daemon runs as root)";
   };
 
   services.udev.extraRules = ''
@@ -131,17 +282,19 @@ in
   environment.etc."blynclight/blynclight_status.py".source = ./blynclight_status.py;
 
   systemd.services.blynclight-status = {
-    description = "BlyncLight local status lights (Tailscale/links/internet)";
+    description = "BlyncLight Speedify status light (single light)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "network-online.target" "tailscaled.service" ];
-    wants = [ "network-online.target" ];
+    after = [ "speedify.service" ];
+    wants = [ "speedify.service" ];
+    # 以 root 行之:須達 Speedify 守護行程之本地介面,又須寫 HID。
     serviceConfig = {
-      User = "blynclight";
-      Group = "blynclight";
       ExecStart = "${pkgs.python3}/bin/python /etc/blynclight/blynclight_status.py";
       Restart = "always";
       RestartSec = "3";
       StateDirectory = "blynclight";
+    };
+    environment = {
+      SPEEDIFY_CLI = "${speedify}/bin/speedify_cli";
     };
   };
 

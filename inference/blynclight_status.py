@@ -1,165 +1,154 @@
 #!/usr/bin/env python3
-"""本機狀態 -> 雙 Embrava Blynclight(無 MQTT,純本機探測)。
-
-燈零(Tailscale/鏈路):
-  綠常亮 = Tailscale 已入網,且通路 >= 2 條
-  藍常亮 = Tailscale 已入網,僅通路 1 條
-  紅常亮 = Tailscale 未入網
-  琥珀閃爍 = Tailscale 已入網,然通路 0 條(異常)
-燈壹(網際網路):
-  綠常亮 = 網際網路可達(TCP + DNS 皆通)
-  紅常亮 = 網際網路不通
-  琥珀常亮 = TCP 通而 DNS 不通(部分可達)
-
-規約(已驗):9 位元組 HID 輸出報告,無報告識別碼。
-  位元組0=0x00,位元組1=R,位元組2=B,位元組3=G,位元組4=0x08(開)/0x09(關),
-  位元組5=0x00,位元組6=0x94,位元組7=0xff,位元組8=0x22
-"""
+# BlyncLight 狀態燈:讀取 Speedify 黏合 VPN 狀態,驅動一盞燈。
+# 單燈(Speedify 專用),燈一留於 clockie 作車充狀態燈,本盒不碰。
+# 燈號(待 Gwyneth 確認):
+#   綠恆亮 = Speedify 已連線,2+ 條鏈路啟用,網際網路通
+#   藍恆亮 = Speedify 已連線,1 條鏈路啟用,網際網路通
+#   琥珀恆亮 = Speedify 已連線但網際網路不通,或帳戶超量(OVERLIMIT)
+#   琥珀閃爍 = Speedify 連線中(connecting / auto-connecting / logging in)
+#   紅恆亮 = Speedify 未連線(logged out / disconnecting / unknown),或守護行程無回應
+#   燈滅 = 燈未接上,或寫入 HID 失敗
+# 狀態來源:
+#   speedify_cli state        -> {"state": "CONNECTED"} 等
+#   speedify_cli stats 1      -> JSON 陣列串,取 connection_stats 中 connected:true 之數
+#   TCP 連線 1.1.1.1:443       -> 經 Speedify 隧道之網際網路(其設預設路由)
+# HID 協定(Embrava,9 位元組輸出報告,無報告 ID):
+#   byte0=0x00, byte1=R, byte2=B, byte3=G, byte4=0x08(亮)/0x09(滅),
+#   byte5=0x00, byte6=0x94, byte7=0xff, byte8=0x22
+# 每 3 秒輪詢一次,狀態改變才寫燈;閃爍以 1 秒為週期。
+import json
 import os
 import socket
 import subprocess
 import time
 
-# ---------------- 設定(環境變數可覆) ----------------
-HID0 = os.environ.get("HID0", "/dev/blynclight0")   # 燈零:Tailscale/鏈路
-HID1 = os.environ.get("HID1", "/dev/blynclight1")   # 燈壹:網際網路
-POLL = float(os.environ.get("POLL_INTERVAL", "3"))  # 探測間隔(秒);閃爍亦以此為週期
-INET_HOSTS = [("1.1.1.1", 443), ("8.8.8.8", 443)]
-DNS_NAME = "example.com"
+HID_DEV = os.environ.get("BLYNCLIGHT_DEV", "/dev/blynclight0")
+SPEEDIFY_CLI = os.environ.get("SPEEDIFY_CLI", "/run/current-system/sw/bin/speedify_cli")
+STATE_DIR = "/var/lib/blynclight"
+POLL_INTERVAL = 3.0
+BLINK_INTERVAL = 1.0
 
-# 色(R,G,B)
-GREEN = (0, 255, 0)
-BLUE = (0, 0, 255)
-RED = (255, 0, 0)
-AMBER = (255, 165, 0)
-OFF = (0, 0, 0)
+# (R, B, G) —— 注意 HID 順序為 R、B、G,非 R、G、B
+GREEN = (0x00, 0x00, 0xFF)
+BLUE = (0x00, 0xFF, 0x00)
+AMBER = (0xFF, 0x00, 0xA5)
+RED = (0xFF, 0x00, 0x00)
 
 
-def report(r=0, g=0, b=0, on=True):
-    flag = 0x08 if on else 0x09
-    return bytes([0x00, r & 0xFF, b & 0xFF, g & 0xFF, flag, 0x00, 0x94, 0xFF, 0x22])
+def hid_report(rgb, on):
+    r, b, g = rgb
+    return bytes([0x00, r, b, g, 0x08 if on else 0x09, 0x00, 0x94, 0xFF, 0x22])
 
 
-_cur = {}  # 每燈上次寫入之 (r,g,b,on),免重複寫
-
-
-def write_light(dev, r, g, b, on=True):
-    if on and (r, g, b) == (0, 0, 0):
-        on = False
-    if _cur.get(dev) == (r, g, b, on):
-        return
+def write_light(rgb, on=True):
     try:
-        fd = os.open(dev, os.O_WRONLY)
-        try:
-            os.write(fd, report(r, g, b, on))
-        finally:
-            os.close(fd)
-    except FileNotFoundError:
-        return  # 燈未插,靜默略過
-    except OSError as e:
-        print(f"{dev}: write failed: {e}", flush=True)
-        return
-    _cur[dev] = (r, g, b, on)
-
-
-# ---------------- 本機探測 ----------------
-def tailscale_up():
-    """tailscale0 介面存且有 100.64/10 之地址,即已入網。"""
-    try:
-        out = subprocess.run(
-            ["ip", "-4", "-o", "addr", "show", "dev", "tailscale0"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-    except Exception:
+        with open(HID_DEV, "wb") as f:
+            f.write(hid_report(rgb, on))
+        return True
+    except OSError:
         return False
-    return " 100." in out
 
 
-def link_count():
-    """計實體乙太網介面中載波通者(除 lo、tailscale0、虛擬介面)。"""
-    n = 0
-    base = "/sys/class/net"
+def run_cli(*args, timeout=10):
+    """執行 speedify_cli,回傳其 stdout;失敗回傳 None。"""
     try:
-        ifaces = os.listdir(base)
-    except OSError:
-        return 0
-    for iface in ifaces:
-        if iface in ("lo", "tailscale0"):
-            continue
-        # 實體介面方有 device 連結;虛擬者(網橋、veth、docker)無之
-        if not os.path.exists(os.path.join(base, iface, "device")):
-            continue
-        try:
-            with open(os.path.join(base, iface, "operstate")) as f:
-                state = f.read().strip()
-            with open(os.path.join(base, iface, "carrier")) as f:
-                carrier = f.read().strip()
-        except OSError:
-            continue
-        if state == "up" and carrier == "1":
-            n += 1
-    return n
-
-
-def internet_status():
-    """返 'up' | 'partial' | 'down'。"""
-    tcp_ok = False
-    for host, port in INET_HOSTS:
-        try:
-            with socket.create_connection((host, port), timeout=5):
-                tcp_ok = True
-                break
-        except OSError:
-            continue
-    if not tcp_ok:
-        return "down"
-    try:
-        socket.getaddrinfo(DNS_NAME, 443, proto=socket.IPPROTO_TCP)
-        return "up"
-    except OSError:
-        return "partial"
-
-
-# ---------------- 主循環 ----------------
-def main():
-    blink_phase = False
-    while True:
-        ts = tailscale_up()
-        links = link_count()
-        net = internet_status()
-
-        # 燈零:Tailscale/鏈路
-        if not ts:
-            c0, blink0 = RED, False
-        elif links >= 2:
-            c0, blink0 = GREEN, False
-        elif links == 1:
-            c0, blink0 = BLUE, False
-        else:
-            c0, blink0 = AMBER, True
-
-        # 燈壹:網際網路
-        if net == "up":
-            c1, blink1 = GREEN, False
-        elif net == "down":
-            c1, blink1 = RED, False
-        else:
-            c1, blink1 = AMBER, False
-
-        blink_phase = not blink_phase
-        for dev, color, blink in ((HID0, c0, blink0), (HID1, c1, blink1)):
-            if blink and blink_phase:
-                write_light(dev, 0, 0, 0, on=False)
-            else:
-                write_light(dev, *color, on=True)
-
-        print(
-            f"tailscale={'up' if ts else 'down'} links={links} "
-            f"internet={net} light0={c0}{' blink' if blink0 else ''} "
-            f"light1={c1}",
-            flush=True,
+        p = subprocess.run(
+            [SPEEDIFY_CLI, *args],
+            capture_output=True, text=True, timeout=timeout,
+            cwd="/var/lib/speedify",
         )
-        time.sleep(POLL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    return p.stdout
+
+
+def speedify_state():
+    out = run_cli("state")
+    if out is None:
+        return None
+    try:
+        return json.loads(out).get("state")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+
+
+def active_links():
+    """以 speedify_cli stats 1 計 connected:true 之連線數;失敗回傳 None。"""
+    out = run_cli("stats", "1", timeout=15)
+    if out is None:
+        return None
+    count = 0
+    seen = False
+    for chunk in out.split("\n\n"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            kind, payload = json.loads(chunk)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if kind != "connection_stats":
+            continue
+        seen = True
+        for conn in payload.get("connections", []):
+            if conn.get("connected"):
+                count += 1
+    return count if seen else None
+
+
+def internet_up():
+    """經隧道 TCP 連線 1.1.1.1:443;3 秒逾時。"""
+    try:
+        s = socket.create_connection(("1.1.1.1", 443), timeout=3)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def decide():
+    """回傳 (rgb, blink)；blink 為 True 時以 BLINK_INTERVAL 閃爍。"""
+    state = speedify_state()
+    if state is None:
+        return RED, False  # 守護行程無回應
+    if state in ("CONNECTING", "AUTO_CONNECTING", "LOGGING_IN"):
+        return AMBER, True
+    if state == "OVERLIMIT":
+        return AMBER, False
+    if state != "CONNECTED":
+        return RED, False  # LOGGED_OUT / DISCONNECTING / UNKNOWN
+    links = active_links()
+    if not internet_up():
+        return AMBER, False
+    if links is None:
+        return GREEN, False  # 連線且通網,鏈路數讀不到時以綠色示意
+    if links >= 2:
+        return GREEN, False
+    if links == 1:
+        return BLUE, False
+    return AMBER, True  # 已連線但 0 條鏈路,異常
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    current = None  # (rgb, blink)
+    blink_on = True
+    last_blink = time.monotonic()
+    while True:
+        rgb, blink = decide()
+        now = time.monotonic()
+        if (rgb, blink) != current:
+            current = (rgb, blink)
+            blink_on = True
+            last_blink = now
+            write_light(rgb, True)
+        elif blink and now - last_blink >= BLINK_INTERVAL:
+            blink_on = not blink_on
+            last_blink = now
+            write_light(rgb, blink_on)
+        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":

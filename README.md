@@ -1,50 +1,106 @@
 # cw56-inference
 
 NixOS auto-install USB for a bare-metal inference box on a ChangWang CW56-58
-mini PC: llama.cpp (Vulkan backend, Radeon Vega iGPU + CPU) serving models
-over the tailnet, with two Embrava BlyncLights showing local status.
+mini PC: llama.cpp (Vulkan backend, Radeon Vega iGPU + CPU) serving Qwen4
+35B + nomic embeddings over the tailnet, with one Embrava BlyncLight showing
+Speedify bonding status.
 
 Pattern: cloned from `clockie-kiosk` (same auto-install ISO shape, same
 Tailscale-join and BlyncLight udev/HID plumbing), but a headless inference
-server instead of a Firefox kiosk, and a local status daemon instead of the
-MQTT bridge.
+server instead of a Firefox kiosk, a local Speedify status daemon instead of
+the MQTT bridge, and a btrfs RAID 0 striped volume instead of two separate
+disks.
 
 Built and validated on pve1 (build LXC `pct 130` `nixbuild2` — disposable).
 
 ## What the box is
 
-- **Hardware (assumed, confirm):** ChangWang CW56-58, AMD Ryzen 7 5825U
-  (8C/16T, Zen 3 Cezanne, Radeon Vega 8 @ 2000MHz), 32GB DDR4-3200,
-  2x M.2 NVMe. See "Assumptions" below.
-- **System + KV cache:** NVMe #1 — GPT, 1G ESP + ext4 root. The llama.cpp
-  KV/prompt cache lives at `/var/cache/llama-cpp`, on the root partition
-  (NVMe #1).
-- **Models:** NVMe #2 — single ext4 partition labeled `models`, mounted at
-  `/var/lib/models`. If NVMe #2 already has a `models` filesystem, the
-  installer KEEPS it (models survive a reinstall); otherwise it formats it.
-  With only one NVMe present, `/var/lib/models` is a plain directory on root.
+- **Hardware (confirmed):** ChangWang CW56-58, AMD Ryzen 7 5825U (8C/16T,
+  Zen 3 Cezanne, Radeon Vega 8 @ 2000MHz), **64GB DDR4-3200**, 2x identical
+  1TB M.2 NVMe (same brand, same purchase — no speed difference to detect).
+- **Storage: RAID 0 stripe.** The two 1TB NVMe drives are striped into one
+  ~2TB btrfs volume (data raid0, metadata raid1, label `nixos`).
+  - ESP (1G, vfat) lives on drive 1, OUTSIDE the stripe (you can't boot
+    from RAID 0 directly).
+  - Subvolume `@` = root, subvolume `@models` = `/var/lib/models`.
+  - Reinstall keeps `@models` (models survive a reinstall); only `@` is
+    rebuilt. With a single NVMe present, the installer falls back to a
+    single-device btrfs with the same subvolume layout.
+  - **Tradeoff:** RAID 0 doubles the failure domain — either drive dying
+    loses the whole 2TB. Everything on the box is reinstallable /
+    re-downloadable (system from this ISO, models from Hugging Face), so
+    it's an acceptable homelab tradeoff. Gwyneth proposed the stripe.
+  - Stripe mechanism: **btrfs raid0**, not mdadm. Reasons: a single
+    `mkfs.btrfs -d raid0 -m raid1` creates the stripe (no separate array
+    create + initrd assemble step); the kernel's btrfs mount scans for all
+    devices by label natively; subvolumes give root/models separation in
+    one volume with the models subvolume preserved across reinstalls;
+    NixOS has first-class btrfs support (initrd + fileSystems subvol).
 - **Inference:** `llama-server` (llama.cpp b9190, `GGML_VULKAN`, built from
   source — the binary cache has no Vulkan variant) via the NixOS
   `services.llama-cpp` module. Listens on :8080, reachable ONLY over the
   tailnet (firewall opens the port on `tailscale0` alone, never on the LAN
-  ports). No model is baked in — drop a GGUF into `/var/lib/models` after
-  install (e.g. `scp model.gguf inference@cw56-inference:/var/lib/models/`)
-  and load it via the server API, or set `services.llama-cpp.model`.
+  ports).
+- **Models (both local, both Q4_K_M 4-bit):**
+  - **PRIMARY — Qwen4-35B-A3B, Q4_K_M, 3 shards, 32,897,838,496 bytes
+    (30.6 GiB).** Source: `ggml-org/Qwen4-35B-A3B-GGUF` (official
+    ggml-org, the llama.cpp team's repo). Files:
+    `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` (10,948,032 B),
+    `-00002-of-00003.gguf` (27,989,660,224 B),
+    `-00003-of-00003.gguf` (4,897,230,240 B). Served on :8080, context
+    16384. NOTE: the verified total (32.9 GB) is larger than the ~21 GB
+    theoretical estimate (4.85 bits/param × 35B), because the vocab
+    embedding, attention, output and router tensors are stored at higher
+    precision. The download is ~33 GB, not ~21 GB.
+  - **EMBEDDINGS (HOT) — nomic-embed-text-v1.5, Q4_K_M, 84,106,624 bytes
+    (84.1 MB).** Source: `nomic-ai/nomic-embed-text-v1.5-GGUF` (official
+    nomic-ai). Single file `nomic-embed-text-v1.5.Q4_K_M.gguf`, 768d.
+    Served by a SECOND llama-server instance with `--embedding` on :8081,
+    loaded at boot and kept running (hot). Endpoints:
+    `POST http://cw56-inference:8081/v1/embeddings` (also `/embedding`).
+    NOT routed to Plexus — both models live on the box.
+  - **Delivery: download on first boot** (NOT baked into the ISO). The
+    `model-download` oneshot service fetches the 4 files into
+    `/var/lib/models` (resume-capable, size-verified) after
+    `network-online.target`, and both llama-server instances wait for it.
+    First boot downloads ~33 GB; the box is SSH-reachable throughout, and
+    the model servers come up once the download finishes. Subsequent boots
+    skip the download instantly.
+  - **Baking rule:** bake the GGUFs into the ISO ONLY if the installer
+    flash drive is >= 50 GB. The current candidate stick (SanDisk 3.2Gen1
+    /dev/sdb on pve1) is 28.7 GB — UNDER the threshold — so the default is
+    download-on-first-boot. If a >= 50 GB stick is provided later, switch
+    to baking (set `bakeModels = true` and wire the GGUFs into the ISO;
+    not implemented yet — the download path is the current design).
+  - Memory: Qwen 32.9 GB + KV cache at 16k context + nomic 84 MB fits in
+    64 GB with headroom. The model's native 1M context is a model
+    capability, not a box capability at full length (KV cache would exceed
+    RAM); the default context is 16384.
 - **Tailscale:** joins automatically at first boot — but ONLY if a reusable
   auth key is present at `tailscale/authkey` when the ISO is built. See
   `tailscale/README.md`. **No key is committed; the ISO in this repo as
   built does not contain one.** Without it the box boots un-joined and needs
   a manual `tailscale up`.
 - **SSH:** `inference@cw56-inference` (agent key only; root login disabled).
-- **Lights:** two BlyncLights on USB, driven by `blynclight-status`
-  (local status, no MQTT). See "Lights" below.
+- **Speedify:** the bonding VPN (proprietary .deb 17.3.0-12956, repackaged
+  with autoPatchelf — see `pkgs/speedify.nix`) runs as a systemd service.
+  Login is a post-install step: `speedify_cli activationcode` gives a URL
+  for Gwyneth to open in a browser; then `speedify_cli startupconnect on`
+  for auto-connect at boot. Login state persists in
+  `/var/lib/speedify/.keys`. Speedify sets the default route when
+  connected; Tailscale keeps its own 100.64/10 route, so SSH over Tailscale
+  works whether Speedify is up or down.
+- **Light:** ONE BlyncLight on USB (light #2), driven by `blynclight-status`
+  (local Speedify status, no MQTT). Light #1 stays on clockie as the car
+  charger status light — untouched. See "Light" below.
 
 ## Disk layout (what the installer creates)
 
 | Disk | Layout |
 |---|---|
-| NVMe #1 (system) | GPT: 1G ESP (`ESP`, vfat) + rest ext4 (`nixos`, root) |
-| NVMe #2 (models) | GPT: single ext4 (`models`) → `/var/lib/models` |
+| NVMe #1 (drive 1) | GPT: 1G ESP (`ESP`, vfat) + rest btrfs data partition |
+| NVMe #2 (drive 2) | GPT: single btrfs data partition |
+| btrfs volume (label `nixos`) | data raid0, metadata raid1, ~2TB; subvol `@` → `/`, subvol `@models` → `/var/lib/models` |
 | marker | `cw56-inference-installed` on the ESP |
 
 Booting the stick on an already-installed machine powers it off (marker
@@ -53,25 +109,26 @@ kernel parameter `cw56.force=1` or by deleting the marker file. Unplug the
 stick after install: if the firmware boots USB first, the machine will
 reinstall instead of booting the system.
 
-## Lights (proposed mapping — confirm with Gwyneth)
+## Light (proposed mapping — confirm with Gwyneth)
 
-Light 0 = Tailscale / link status (`/dev/blynclight0`):
-- solid green — Tailscale up AND 2+ physical links up
-- solid blue — Tailscale up, only 1 link up
-- solid red — Tailscale down / not joined
-- amber blinking — Tailscale up but 0 links (shouldn't happen)
+Single light (`/dev/blynclight0`), Speedify-only:
 
-Light 1 = internet (`/dev/blynclight1`):
-- solid green — internet reachable (TCP + DNS both work)
-- solid red — internet down
-- solid amber — TCP works but DNS fails (partial)
+- solid green — Speedify CONNECTED, 2+ links active, internet up
+- solid blue — Speedify CONNECTED, 1 link active, internet up
+- solid amber — Speedify CONNECTED but internet down, or account OVERLIMIT
+- amber blinking — Speedify CONNECTING / AUTO_CONNECTING / LOGGING_IN
+- solid red — Speedify disconnected (LOGGED_OUT / DISCONNECTING / UNKNOWN),
+  or the daemon not responding
+- off — light unplugged, or HID write failed
 
-Light assignment follows hidraw enumeration order (`/dev/blynclight0`,
-`/dev/blynclight1` via udev `SYMLINK+="blynclight%n"`); swap the two
-physical lights to swap their roles. The daemon polls every 3s and only
-writes on change. Status is read locally (`ip addr` for the tailnet IP,
-`/sys/class/net/*/operstate` + `carrier` for link count, TCP connect to
-1.1.1.1:443 / 8.8.8.8:443 plus a DNS lookup for internet).
+Status is read locally (`speedify_cli state` for the connection state,
+`speedify_cli stats 1` counting connections with `connected: true` for the
+active link count, TCP connect to 1.1.1.1:443 through the tunnel for
+internet). The daemon polls every 3s and only writes on change (blink
+period 1s). The light is NOT tested from pve1 (the second BlyncLight isn't
+plugged into pve1 — no Embrava device, no hidraw nodes); it plugs into the
+CW56-58 itself via microUSB, and the light test happens on the box after
+install.
 
 ## Build
 
@@ -83,7 +140,7 @@ source /root/.nix-profile/etc/profile.d/nix.sh
 nix flake check --no-build
 nix build .#nixosConfigurations.installer.config.system.build.isoImage \
   --option sandbox false -L --print-out-paths
-# result/iso/*.iso  (~2-3 GB)
+# result/iso/*.iso  (~2-3 GB; models are NOT baked in — see "Baking rule")
 ```
 
 Note: the first build compiles llama.cpp with Vulkan from source
@@ -99,53 +156,65 @@ S=$(stat -c %s cw56-inference.iso); head -c $S /dev/sdX | sha256sum; sha256sum c
 
 ## Install (target device)
 
-Boot the stick (UEFI). The installer auto-detects NVMe disks (sorted by
-name: first = system, second = models), partitions as above, installs
-offline from the ISO-baked closure, writes the marker on the ESP, then
-reboots. Install log is saved to `EFIBOOT/autoinstall.log` on the stick.
+Boot the stick (UEFI). The installer auto-detects the two NVMe drives
+(sorted by name), verifies they report the same model (warns, doesn't block,
+if they differ), partitions as above, creates the btrfs raid0 volume,
+installs offline from the ISO-baked closure, writes the marker on the ESP,
+then reboots. Install log is saved to `EFIBOOT/autoinstall.log` on the stick.
 
 ## Post-install
 
 - SSH: `inference@cw56-inference` (agent key only; root login disabled).
 - Tailscale: if no key was baked in, `tailscale up` with a fresh auth key.
-- Models: `scp *.gguf inference@cw56-inference:/var/lib/models/` (the
-  `inference` user owns `/var/lib/models` via the mount; use sudo if needed).
-- Check the server: `curl http://cw56-inference:8080/health` over the tailnet.
-- Lights: `systemctl status blynclight-status`; logs in the journal.
+- First boot downloads the models (~33 GB) into `/var/lib/models` — watch
+  `systemctl status model-download`; the llama servers start after it.
+- Check the servers over the tailnet:
+  `curl http://cw56-inference:8080/health` (Qwen),
+  `curl http://cw56-inference:8081/health` (nomic embeddings).
+- Speedify login: `speedify_cli activationcode` (open the URL in a browser),
+  then `speedify_cli startupconnect on`.
+- Light: `systemctl status blynclight-status`; logs in the journal.
 
 ## Config knobs (top of `inference/configuration.nix`)
 
 - `hostName` — default `cw56-inference` (confirm).
-- `modelDir` — default `/var/lib/models`.
-- `kvCtx` — llama-server context size, 8192 (drives KV-cache size).
-  With 32GB RAM this is a sane default; lower it if the box has less RAM.
+- `modelDir` — default `/var/lib/models` (btrfs `@models` subvolume).
+- `kvCtx` — Qwen context size, 16384 (drives KV-cache size). With 64GB RAM
+  this is a sane default; the 1M native context is not usable at full length.
 - `gpuLayers` — layers offloaded to the iGPU, 99 (all). Lower if a model
   doesn't fit in shared GPU memory.
-- `llamaPort` — 8080.
+- `llamaPort` — 8080 (Qwen chat). `embedPort` — 8081 (nomic embeddings).
+- `bakeModels` — false (download on first boot). Only set true with a
+  >= 50 GB flash drive (baking path not yet implemented).
 
 ## USB / NFS (future)
 
 Nothing is implemented for NFS now, and nothing blocks it: `usb_storage`
 and `uas` stay in the initrd, no USB ports are claimed by the system, and
-the two BlyncLights use two of the five USB ports (the rest, including
+the single BlyncLight uses one of the five USB ports (the rest, including
 Type-C, stay free). A USB disk for NFS can be added later with a mount +
 `services.nfs.server` entry.
 
 ## Assumptions to confirm with Gwyneth
 
-- Exact CPU (assumed 5825U / Vega 8), RAM (assumed 32GB), NVMe sizes.
 - Hostname `cw56-inference`.
 - Light color/pattern mapping above.
 - Tailscale auth key: a NEW reusable key must be minted (see
   `tailscale/README.md`); clockie's key is deliberately NOT reused.
-- Which NVMe slot is "system" vs "models" (installer picks by sorted
-  device name; labels make the mounts stable regardless).
+- Speedify login: needs her Speedify account (activation-code flow after
+  first boot); no credential is baked in.
+- Model sizes: Qwen Q4_K_M verified at 32.9 GB total (not ~21 GB — see
+  "Models" above); nomic Q4_K_M verified at 84.1 MB (not ~70 MB).
+- The >= 50 GB baking rule: current stick is 28.7 GB, so download-on-first-
+  boot is the plan unless she provides a bigger stick.
 
 ## Secrets
 
 `tailscale/authkey` (tailnet join key; reusable, non-expiring) is
 intentionally NOT committed. Never make this repo public while it holds a
-live key. The SSH `authorized_keys` are public keys only.
+live key. The SSH `authorized_keys` are public keys only. No Speedify or
+Plexus credential is baked in (Speedify login happens after install; the
+box does not call Plexus — both models are local).
 
 ## Comments policy
 
