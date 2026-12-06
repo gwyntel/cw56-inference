@@ -1,5 +1,5 @@
 # 安裝介質:最小安裝 ISO + 自動裝機(離線,推理閉環內藏)。
-{ config, pkgs, inference, ... }:
+{ config, pkgs, lib, inference, ... }:
 
 {
   # 僅允 Speedify 此一專有包(推理閉環含之)
