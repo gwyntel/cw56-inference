@@ -30,6 +30,18 @@ save_log() {
 die() { log "FATAL: $*"; save_log; say "INSTALL FAILED: $* — log: EFIBOOT/autoinstall.log on the stick"; sleep 86400; exit 1; }
 # 凡敗必有誌:set -e 之下,任何一步之敗皆顯其行與其命
 trap 'die "step failed at line $LINENO: $BASH_COMMAND"' ERR
+# 刪子卷及其子子卷(由深及淺),並將其誤寫入誌。徑刪每敗之故有二:子卷含子子卷,或子卷為預設子卷(預設者不可刪)。故先清子子卷,再復預設為頂層(5),方刪之。敗則返 1。
+delete_subvol_tree() {
+  local top="$1" sub="$2" child
+  while IFS= read -r child; do
+    [ -n "$child" ] || continue
+    log "deleting child subvolume $child"
+    btrfs subvolume delete "$top/$child" 2>&1 | tee -a "$LOG" || return 1
+  done < <(btrfs subvolume list -o "$top/$sub" 2>/dev/null | awk '{print $NF}' | sort -r)
+  btrfs subvolume set-default 5 "$top" 2>&1 | tee -a "$LOG" || true
+  btrfs subvolume delete "$top/$sub" 2>&1 | tee -a "$LOG" || return 1
+  return 0
+}
 
 # --- 0. 工具預檢:缺則早敗,免半途 ---
 for t in lsblk blkid partx blockdev awk sgdisk mkfs.vfat mkfs.btrfs btrfs mount umount nixos-install efibootmgr wipefs; do
@@ -143,6 +155,7 @@ log "data partitions: ${DATA_PARTS[*]}"
 # --- 3b. 條帶卷:已有 nixos 之 btrfs 且含 @models,則留之,僅重建 @;否則新建 ---
 # (分區已重劃,故舊 btrfs 之分區若在,必為新分區表所指之同一位置;blkid 以標籤認之)
 KEEP_MODELS=0
+REUSE_OK=0
 if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs" ] \
    && [ "$(blkid -s LABEL -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "nixos" ]; then
   log "existing btrfs 'nixos' found on ${DATA_PARTS[0]} — reusing volume"
@@ -154,14 +167,31 @@ if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs
   fi
   if [ -d /run/btrfs-top/@ ]; then
     log "deleting old @ (root) subvolume"
-    btrfs subvolume delete /run/btrfs-top/@
+    if delete_subvol_tree /run/btrfs-top @; then
+      REUSE_OK=1
+    elif [ "$KEEP_MODELS" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@models 2>/dev/null)" ]; then
+      # @ 刪不得,且 @models 已有模型:勿抹卷,明敗以護模型
+      die "cannot delete old @ subvolume and @models has models — refusing to wipe (see log)"
+    else
+      # @ 刪不得,然 @models 空無模型:棄舊卷重建之,模型可重下
+      log "@ cannot be deleted and @models is empty — wiping volume and recreating"
+      umount /run/btrfs-top
+      rmdir /run/btrfs-top 2>/dev/null || true
+      KEEP_MODELS=0
+      REUSE_OK=0
+    fi
+  else
+    REUSE_OK=1
   fi
-  [ "$KEEP_MODELS" = 0 ] && btrfs subvolume create /run/btrfs-top/@models
-  btrfs subvolume create /run/btrfs-top/@
-  sync
-  umount /run/btrfs-top
-  rmdir /run/btrfs-top 2>/dev/null || true
-else
+  if [ "$REUSE_OK" = 1 ]; then
+    [ "$KEEP_MODELS" = 0 ] && btrfs subvolume create /run/btrfs-top/@models
+    btrfs subvolume create /run/btrfs-top/@
+    sync
+    umount /run/btrfs-top
+    rmdir /run/btrfs-top 2>/dev/null || true
+  fi
+fi
+if [ "$REUSE_OK" = 0 ]; then
   # 旧分区或有残留文件系统签名(zap 只清分区表,不清数据区签名);先清签名,免 mkfs.btrfs 拒写
   log "wiping old filesystem signatures from ${DATA_PARTS[*]}"
   wipefs -a "${DATA_PARTS[@]}"
