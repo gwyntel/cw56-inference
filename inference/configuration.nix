@@ -36,7 +36,8 @@ let
     CURL="${pkgs.curl}/bin/curl"
     mkdir -p "$MODEL_DIR"
     download() { # $1=網址 $2=目的 $3=預期位元組
-      local url="$1" dest="$2" want="$3" tmp="$dest.part"
+      local url="$1" dest="$2" want="$3"
+      local tmp="$dest.part"
       if [ -f "$dest" ] && [ "$(${pkgs.coreutils}/bin/stat -c %s "$dest")" = "$want" ]; then
         echo "have $dest ($want bytes)"
         return 0
