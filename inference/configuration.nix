@@ -145,6 +145,9 @@ in
     openssh.authorizedKeys.keyFiles = [ ../ssh/authorized_keys ];
   };
 
+  # 免密 sudo:輪組之員無須密碼即可 sudo,俾遠程施管
+  security.sudo.wheelNeedsPassword = false;
+
   services.openssh = {
     enable = true;
     settings.PasswordAuthentication = false;

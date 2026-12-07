@@ -8,8 +8,8 @@
 #   單盤時亦同佈局(單設備 btrfs),無條帶。
 # 重裝時若已有 nixos 之 btrfs 且含 @models,則留 @models(護模型),僅重建 @。
 # 條帶化之代價:任一盤壞則全卷失;然系統可由 ISO 重裝,模型可重下,故為可受之家用取捨。
-# 安全性:此棒以 USB 啟則抹所啟機器之內置盤;裝成之後,復啟則見記號而止,免復抹之環。
-# 復裝之法:核心參數加 cw56.force=1,或先去 ESP 之記號檔。
+# 安全性:此棒以 USB 啟則抹所啟機器之內置盤;復啟亦重裝,故勿留棒於機。@models 留之,僅重建 @。
+# 復裝:徑啟此棒即重裝,無須鍵盤亦無須參數。
 set -euo pipefail
 
 MARKER="cw56-inference-installed"  # 記號檔名,置於 ESP 根
@@ -99,27 +99,21 @@ fi
 log "ESP disk: $ESP_DISK; data disks: ${DATA_DISKS[*]}"
 say "CW56-INFERENCE: striping ${#DATA_DISKS[@]} NVMe disk(s) — installing…"
 
-# --- 2. 已裝則止:凡 ESP 盤 vfat 分區查記號(cw56.force 可越) ---
-if ! grep -q 'cw56.force' /proc/cmdline; then
-  found=""
-  for part in $(lsblk -rnpo NAME "$ESP_DISK" | tail -n +2); do
-    [ "$(blkid -s TYPE -o value "$part" 2>/dev/null || true)" = "vfat" ] || continue
-    if mount -o ro -t vfat "$part" "$MNT" 2>/dev/null; then
-      [ -f "$MNT/$MARKER" ] && found=1
-      umount "$MNT" 2>/dev/null || true
-      [ -n "$found" ] && break
-    fi
-  done
-  if [ -n "$found" ]; then
-    log "already installed on $ESP_DISK — powering off. Unplug this USB stick, then power on."
-    save_log
-    say "ALREADY INSTALLED on $ESP_DISK — powering off. Unplug the stick, then power on."
-    systemctl poweroff
-    sleep 600; exit 0
+# --- 2. 已裝則重裝:凡 ESP 盤 vfat 分區查記號,見則重裝 ---
+# 此棒以 USB 啟則恆重裝;主人已拔鍵盤,故不待人工確認。@models 留之,僅重建 @。
+found=""
+for part in $(lsblk -rnpo NAME "$ESP_DISK" | tail -n +2); do
+  [ "$(blkid -s TYPE -o value "$part" 2>/dev/null || true)" = "vfat" ] || continue
+  if mount -o ro -t vfat "$part" "$MNT" 2>/dev/null; then
+    [ -f "$MNT/$MARKER" ] && found=1
+    umount "$MNT" 2>/dev/null || true
+    [ -n "$found" ] && break
   fi
-  log "no marker on $ESP_DISK — proceeding with install"
+done
+if [ -n "$found" ]; then
+  log "already installed on $ESP_DISK — reinstalling automatically (@models preserved)"
 else
-  log "cw56.force on cmdline — marker check skipped"
+  log "no marker on $ESP_DISK — proceeding with install"
 fi
 
 # --- 3. 分區:盤一 ESP 一G + 數據;盤二全數據(若有) ---
