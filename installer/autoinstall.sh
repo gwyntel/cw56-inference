@@ -32,7 +32,7 @@ die() { log "FATAL: $*"; save_log; say "INSTALL FAILED: $* — log: EFIBOOT/auto
 trap 'die "step failed at line $LINENO: $BASH_COMMAND"' ERR
 
 # --- 0. 工具預檢:缺則早敗,免半途 ---
-for t in lsblk blkid partx blockdev awk sgdisk mkfs.vfat mkfs.btrfs btrfs mount umount nixos-install efibootmgr; do
+for t in lsblk blkid partx blockdev awk sgdisk mkfs.vfat mkfs.btrfs btrfs mount umount nixos-install efibootmgr wipefs; do
   command -v "$t" >/dev/null || die "missing tool: $t"
 done
 modprobe btrfs 2>/dev/null || true
@@ -168,12 +168,15 @@ if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs
   umount /run/btrfs-top
   rmdir /run/btrfs-top 2>/dev/null || true
 else
+  # 旧分区或有残留文件系统签名(zap 只清分区表,不清数据区签名);先清签名,免 mkfs.btrfs 拒写
+  log "wiping old filesystem signatures from ${DATA_PARTS[*]}"
+  wipefs -a "${DATA_PARTS[@]}"
   if [ "${#DATA_PARTS[@]}" -ge 2 ]; then
     log "creating btrfs raid0 (data) / raid1 (metadata), label nixos, on ${DATA_PARTS[*]}"
-    mkfs.btrfs -d raid0 -m raid1 -L nixos "${DATA_PARTS[@]}"
+    mkfs.btrfs -f -d raid0 -m raid1 -L nixos "${DATA_PARTS[@]}"
   else
     log "creating single-device btrfs, label nixos, on ${DATA_PARTS[0]}"
-    mkfs.btrfs -L nixos "${DATA_PARTS[0]}"
+    mkfs.btrfs -f -L nixos "${DATA_PARTS[0]}"
   fi
   sync
   blockdev --flushbufs "${DATA_PARTS[@]}" || true
