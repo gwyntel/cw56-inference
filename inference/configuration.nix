@@ -7,7 +7,7 @@ let
   # 可調之參(主人在此易之即可,無須深讀全檔)
   hostName = "cw56-inference";   # 主機名(待主人確認)
   modelDir = "/var/lib/models";  # 模型所在(條帶卷之 @models 子卷)
-  kvCtx = 16384;                 # 上下文長度,定 KV 快取之大小(RAM 64G 之預設)
+  kvCtx = 32768;                 # 上下文長度,定 KV 快取之大小;q8_0 量化,32k 實測可用(2026-12-08)
   gpuLayers = 99;                # 卸載至 iGPU 之層數(99 = 盡可能全卸)
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
@@ -239,6 +239,8 @@ in
     extraFlags = [
       "-c" (toString kvCtx)
       "-ngl" (toString gpuLayers)
+      "--cache-type-k" "q8_0"
+      "--cache-type-v" "q8_0"
     ];
   };
 
