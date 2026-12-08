@@ -19,7 +19,9 @@
 import json
 import os
 import socket
+import stat
 import subprocess
+import sys
 import time
 
 HID_DEV = os.environ.get("BLYNCLIGHT_DEV", "/dev/blynclight0")
@@ -41,6 +43,14 @@ def hid_report(rgb, on):
 
 
 def write_light(rgb, on=True):
+    # 燈未接上時,/dev/blynclight0 不存;徑開寫會在 /dev 生一尋常檔,
+    # 致 udev 後不能建符號連結,且寫入永沉於檔中而燈不亮。故先驗其為字符設備。
+    try:
+        mode = os.stat(HID_DEV).st_mode
+    except OSError:
+        return False
+    if not stat.S_ISCHR(mode):
+        return False
     try:
         with open(HID_DEV, "wb") as f:
             f.write(hid_report(rgb, on))
@@ -136,6 +146,7 @@ def main():
     current = None  # (rgb, blink)
     blink_on = True
     last_blink = time.monotonic()
+    warned_missing = False
     while True:
         rgb, blink = decide()
         now = time.monotonic()
@@ -143,7 +154,9 @@ def main():
             current = (rgb, blink)
             blink_on = True
             last_blink = now
-            write_light(rgb, True)
+            if not write_light(rgb, True) and not warned_missing:
+                print(f"blynclight: no HID device at {HID_DEV} — light not connected?", file=sys.stderr, flush=True)
+                warned_missing = True
         elif blink and now - last_blink >= BLINK_INTERVAL:
             blink_on = not blink_on
             last_blink = now
