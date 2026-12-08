@@ -37,6 +37,9 @@ let
       hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
     };
     npmDeps = pkgs.runCommand "llama-cpp-1.1.1-npm-deps-empty" { } "mkdir -p $out";
+    # npmConfigHook 亦會 pushd tools/ui 並校對 package-lock.json,故自 nativeBuildInputs 剔除之;
+    # 本盒不建 UI,無需 npm。
+    nativeBuildInputs = pkgs.lib.filter (x: x != pkgs.npmHooks.npmConfigHook) old.nativeBuildInputs;
     preConfigure = ''
       prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=$(cat COMMIT)"
     '';
