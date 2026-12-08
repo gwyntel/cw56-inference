@@ -24,7 +24,17 @@ let
   nomicModel = "nomic-embed-text-v1.5.Q4_K_M.gguf";
   bakeModels = false;  # 候選快閃盤 28.7G < 50G,故不烘入,首啟下載
 
-  llamaVulkan = pkgs.llama-cpp.override { vulkanSupport = true; };
+  # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
+  # 故覆寫原始碼為 v1.1.1(b12977,2026-12-04,首含 Qwen4 之穩定版)。
+  llamaVulkan = (pkgs.llama-cpp.override { vulkanSupport = true; }).overrideAttrs (old: {
+    version = "1.1.1";
+    src = pkgs.fetchFromGitHub {
+      owner = "ggml-org";
+      repo = "llama.cpp";
+      rev = "v1.1.1";
+      hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
+    };
+  });
 
   # 首啟下載模型(4 個檔案,驗大小,斷點續傳;已齊則即退)。
   # 須直連網際網路(LAN 之 DHCP,非經 Speedify)。
@@ -202,7 +212,7 @@ in
   };
 
   ############ 推理:llama.cpp(Vulkan) ############
-  # llama.cpp b9190(Vulkan 後端,GGML_VULKAN),由源編譯(快取無此變體)
+  # llama.cpp v1.1.1(Vulkan 後端,GGML_VULKAN),由源編譯(快取無此變體)
   # KV 快取置於 /var/cache/llama-cpp,即條帶卷之根子卷
   services.llama-cpp = {
     enable = true;
