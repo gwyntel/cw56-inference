@@ -26,6 +26,8 @@ let
 
   # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
   # 故覆寫原始碼為 v1.1.1(b12977,2026-12-04,首含 Qwen4 之穩定版)。
+  # v1.1.1 將網頁 UI 由 tools/ui 移至頂層 ui/,且改為選配(LLAMA_BUILD_UI,預設 OFF)。
+  # 本盒僅用 API,故跳過 npm UI 建置:空 npm deps + preConfigure 不跑 npm。
   llamaVulkan = (pkgs.llama-cpp.override { vulkanSupport = true; }).overrideAttrs (old: {
     version = "1.1.1";
     src = pkgs.fetchFromGitHub {
@@ -34,6 +36,13 @@ let
       rev = "v1.1.1";
       hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
     };
+    npmDeps = pkgs.runCommand "llama-cpp-1.1.1-npm-deps-empty" { } "mkdir -p $out";
+    preConfigure = ''
+      prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=$(cat COMMIT)"
+    '';
+    cmakeFlags = old.cmakeFlags ++ [
+      (pkgs.lib.cmakeBool "LLAMA_BUILD_UI" false)
+    ];
   });
 
   # 首啟下載模型(4 個檔案,驗大小,斷點續傳;已齊則即退)。
