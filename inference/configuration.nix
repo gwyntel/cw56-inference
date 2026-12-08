@@ -7,7 +7,7 @@ let
   # 可調之參(主人在此易之即可,無須深讀全檔)
   hostName = "cw56-inference";   # 主機名(待主人確認)
   modelDir = "/var/lib/models";  # 模型所在(條帶卷之 @models 子卷)
-  kvCtx = 32768;                 # 上下文長度,定 KV 快取之大小;q8_0 量化,32k 實測可用(2026-12-08)
+  kvCtx = 65536;                 # 上下文長度,定 KV 快取之大小;turbo3 量化,64k 約等 32k q8_0 之 RAM
   gpuLayers = 99;                # 卸載至 iGPU 之層數(99 = 盡可能全卸)
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
@@ -25,25 +25,27 @@ let
   bakeModels = false;  # 候選快閃盤 28.7G < 50G,故不烘入,首啟下載
 
   # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
-  # 故覆寫原始碼為 v1.1.1(b12977,2026-12-04,首含 Qwen4 之穩定版)。
-  # v1.1.1 將網頁 UI 由 tools/ui 移至頂層 ui/,且改為選配(LLAMA_BUILD_UI,預設 OFF)。
+  # 故覆寫原始碼為 Atomic llama.cpp TurboQuant 分支(master,建置號 14209,2026-12-08)。
+  # 此分支供 TurboQuant KV 快取(turbo3 約 3.25 位元,約 4.9 倍壓縮),Vulkan 亦可用;
+  # 預建二進位之 Vulkan 後端於 NixOS 不見 GPU,故須自源編譯,方得正統 Vulkan 整合。
+  # 其網頁 UI 在頂層 ui/,且改為選配(LLAMA_BUILD_UI,預設 OFF)。
   # 本盒僅用 API,故跳過 npm UI 建置:空 npm deps、剔除 npmConfigHook、preConfigure 不跑 npm。
-  # 版號用建置號 12977(非 1.1.1):build-info.cpp 以 LLAMA_BUILD_NUMBER 為整數字面量,
-  # 1.1.1 會編譯失敗(too many decimal points)。COMMIT 亦以 v1.1.1 之雜湊代之(tarball 無此檔)。
+  # 版號用建置號 14209:build-info.cpp 以 LLAMA_BUILD_NUMBER 為整數字面量,
+  # 語義版號會編譯失敗(too many decimal points)。COMMIT 亦以此分支之雜湊代之(tarball 無此檔)。
   llamaVulkan = (pkgs.llama-cpp.override { vulkanSupport = true; }).overrideAttrs (old: {
-    version = "12977";
+    version = "14209";
     src = pkgs.fetchFromGitHub {
-      owner = "ggml-org";
-      repo = "llama.cpp";
-      rev = "v1.1.1";
-      hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
+      owner = "AtomicBot-ai";
+      repo = "atomic-llama-cpp-turboquant";
+      rev = "e51872ed89671f713dd159e023896d9d85d185c0";
+      hash = "sha256-QrlSZgKhRhELKfbEQgx11BsE9CSFQ18cJpwGtJB6oRU=";
     };
-    npmDeps = pkgs.runCommand "llama-cpp-12977-npm-deps-empty" { } "mkdir -p $out";
+    npmDeps = pkgs.runCommand "llama-cpp-14209-npm-deps-empty" { } "mkdir -p $out";
     # npmConfigHook 亦會 pushd tools/ui 並校對 package-lock.json,故自 nativeBuildInputs 剔除之;
     # 本盒不建 UI,無需 npm。
     nativeBuildInputs = pkgs.lib.filter (x: x != pkgs.npmHooks.npmConfigHook) old.nativeBuildInputs;
     preConfigure = ''
-      prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=1579b02545274244eb159d204218d8dfab37baf0"
+      prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=e51872ed89671f713dd159e023896d9d85d185c0"
     '';
     cmakeFlags = old.cmakeFlags ++ [
       (pkgs.lib.cmakeBool "LLAMA_BUILD_UI" false)
@@ -239,8 +241,8 @@ in
     extraFlags = [
       "-c" (toString kvCtx)
       "-ngl" (toString gpuLayers)
-      "--cache-type-k" "q8_0"
-      "--cache-type-v" "q8_0"
+      "--cache-type-k" "turbo3"
+      "--cache-type-v" "turbo3"
     ];
   };
 
