@@ -27,21 +27,23 @@ let
   # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
   # 故覆寫原始碼為 v1.1.1(b12977,2026-12-04,首含 Qwen4 之穩定版)。
   # v1.1.1 將網頁 UI 由 tools/ui 移至頂層 ui/,且改為選配(LLAMA_BUILD_UI,預設 OFF)。
-  # 本盒僅用 API,故跳過 npm UI 建置:空 npm deps + preConfigure 不跑 npm。
+  # 本盒僅用 API,故跳過 npm UI 建置:空 npm deps、剔除 npmConfigHook、preConfigure 不跑 npm。
+  # 版號用建置號 12977(非 1.1.1):build-info.cpp 以 LLAMA_BUILD_NUMBER 為整數字面量,
+  # 1.1.1 會編譯失敗(too many decimal points)。COMMIT 亦以 v1.1.1 之雜湊代之(tarball 無此檔)。
   llamaVulkan = (pkgs.llama-cpp.override { vulkanSupport = true; }).overrideAttrs (old: {
-    version = "1.1.1";
+    version = "12977";
     src = pkgs.fetchFromGitHub {
       owner = "ggml-org";
       repo = "llama.cpp";
       rev = "v1.1.1";
       hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
     };
-    npmDeps = pkgs.runCommand "llama-cpp-1.1.1-npm-deps-empty" { } "mkdir -p $out";
+    npmDeps = pkgs.runCommand "llama-cpp-12977-npm-deps-empty" { } "mkdir -p $out";
     # npmConfigHook 亦會 pushd tools/ui 並校對 package-lock.json,故自 nativeBuildInputs 剔除之;
     # 本盒不建 UI,無需 npm。
     nativeBuildInputs = pkgs.lib.filter (x: x != pkgs.npmHooks.npmConfigHook) old.nativeBuildInputs;
     preConfigure = ''
-      prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=$(cat COMMIT)"
+      prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=1579b02545274244eb159d204218d8dfab37baf0"
     '';
     cmakeFlags = old.cmakeFlags ++ [
       (pkgs.lib.cmakeBool "LLAMA_BUILD_UI" false)
