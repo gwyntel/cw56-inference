@@ -38,7 +38,7 @@ let
       owner = "AtomicBot-ai";
       repo = "atomic-llama-cpp-turboquant";
       rev = "e51872ed89671f713dd159e023896d9d85d185c0";
-      hash = "sha256-QrlSZgKhRhELKfbEQgx11BsE9CSFQ18cJpwGtJB6oRU=";
+      hash = "sha256-2IAI9RVjjr/33r2fW7j0sXn7TC3/y4Kx8rh50cKRvX8=";
     };
     npmDeps = pkgs.runCommand "llama-cpp-14209-npm-deps-empty" { } "mkdir -p $out";
     # npmConfigHook 亦會 pushd tools/ui 並校對 package-lock.json,故自 nativeBuildInputs 剔除之;
