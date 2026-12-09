@@ -1,6 +1,6 @@
 # CW56-58 推理盒:裸機 Vulkan 加速 CPU 推理(llama.cpp + Vega iGPU)。
 # 實機:64G RAM,兩枚同型 1T NVMe 條帶化(RAID 0,btrfs)約 2T。
-# 模型:Qwen4-35B-A3B(Q4_K_M,主模型,聊天) + nomic-embed-text-v1.5(Q4_K_M,嵌入,熱備)。
+# 模型:Rune 26B-A4B 決策模型(IQ4_XS-dyn,唯一服務,8082 埠)。Qwen 與 nomic 此構建停用,留待後建再啟。
 { config, pkgs, lib, ... }:
 
 let
@@ -11,6 +11,8 @@ let
   gpuLayers = 99;                # 卸載至 iGPU 之層數(99 = 盡可能全卸)
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
+  runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
+  runeCtx = 32768;               # Rune 上下文;判官路由上限 32768 Gemma 詞元
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
   # 模型(Q4_K_M,皆 4-bit;來源為 Hugging Face GGUF,首啟下載):
@@ -19,9 +21,13 @@ let
   #     實測大於 21G 之理論估值,因詞表嵌入、注意力、輸出層等以高精度存之。
   #   nomic-embed-text-v1.5 Q4_K_M:單片,84,106,624 位元組(84.1 MB)。
   #     來源 nomic-ai/nomic-embed-text-v1.5-GGUF(官方 nomic-ai)。
+  #   Rune 26B-A4B v3 IQ4_XS-dyn:單片,16,741,365,056 位元組(約 16.7 GiB)。
+  #     來源 Livesport/rune-26b-a4b-v3-GGUF(決策模型,不生文本;SystemOne 協議在 Plexus 側)。
+  #   此構建(build10)唯 Rune 服役;Qwen 與 nomic 停用,首啟亦不下載,後建再啟。
   # 烘入規則:僅當快閃盤 >= 50G 時方烘入 ISO;現候選盤 28.7G,故首啟下載。
   qwenModel = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf";
   nomicModel = "nomic-embed-text-v1.5.Q4_K_M.gguf";
+  runeModel = "rune-26b-a4b-v3-IQ4_XS-dyn.gguf";
   bakeModels = false;  # 候選快閃盤 28.7G < 50G,故不烘入,首啟下載
 
   # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
@@ -52,13 +58,15 @@ let
     ];
   });
 
-  # 首啟下載模型(4 個檔案,驗大小,斷點續傳;已齊則即退)。
+  # 首啟下載模型(Rune 單片,驗大小,斷點續傳;已齊則即退)。
+  # Qwen 與 nomic 之下載行留為註解,後建再啟時取消註解即可。
   # 須直連網際網路(LAN 之 DHCP,非經 Speedify)。
   modelDownload = pkgs.writeShellScript "model-download" ''
     set -euo pipefail
     MODEL_DIR="${modelDir}"
     BASE_QWEN="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main"
     BASE_NOMIC="https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main"
+    BASE_RUNE="https://huggingface.co/Livesport/rune-26b-a4b-v3-GGUF/resolve/main"
     CURL="${pkgs.curl}/bin/curl"
     mkdir -p "$MODEL_DIR"
     download() { # $1=網址 $2=目的 $3=預期位元組
@@ -75,10 +83,12 @@ let
       ${pkgs.coreutils}/bin/mv "$tmp" "$dest"
       chown llama:llama "$dest"
     }
-    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" 10948032
-    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" 27989660224
-    download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" 4897230240
-    download "$BASE_NOMIC/${nomicModel}" "$MODEL_DIR/${nomicModel}" 84106624
+    # build10 停用:Qwen 三片與 nomic 不下載(服務亦停),後建再啟。
+    # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" 10948032
+    # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" 27989660224
+    # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" 4897230240
+    # download "$BASE_NOMIC/${nomicModel}" "$MODEL_DIR/${nomicModel}" 84106624
+    download "$BASE_RUNE/${runeModel}" "$MODEL_DIR/${runeModel}" 16741365056
     echo "all models present in $MODEL_DIR"
   '';
 
@@ -216,7 +226,7 @@ in
 
   ############ 模型:首啟下載(未烘入 ISO,因快閃盤 28.7G < 50G) ############
   systemd.services.model-download = {
-    description = "Download Qwen4-35B-A3B + nomic-embed GGUFs on first boot";
+    description = "Download Rune 26B-A4B GGUF on first boot";
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
@@ -230,21 +240,22 @@ in
   ############ 推理:llama.cpp(Vulkan) ############
   # llama.cpp v1.1.1(Vulkan 後端,GGML_VULKAN),由源編譯(快取無此變體)
   # KV 快取置於 /var/cache/llama-cpp,即條帶卷之根子卷
-  services.llama-cpp = {
-    enable = true;
-    package = llamaVulkan;
-    model = "${modelDir}/${qwenModel}";
-    modelsDir = modelDir;
-    host = llamaHost;
-    port = llamaPort;
-    openFirewall = false;  # 防火牆另以介面限之(見下)
-    extraFlags = [
-      "-c" (toString kvCtx)
-      "-ngl" (toString gpuLayers)
-      "--cache-type-k" "turbo3"
-      "--cache-type-v" "turbo3"
-    ];
-  };
+  # build10:Qwen 服務停用,後建再啟;Rune 服務見下(llama-rune)。
+#   services.llama-cpp = {
+#     enable = true;
+#     package = llamaVulkan;
+#     model = "${modelDir}/${qwenModel}";
+#     modelsDir = modelDir;
+#     host = llamaHost;
+#     port = llamaPort;
+#     openFirewall = false;  # 防火牆另以介面限之(見下)
+#     extraFlags = [
+#       "-c" (toString kvCtx)
+#       "-ngl" (toString gpuLayers)
+#       "--cache-type-k" "turbo3"
+#       "--cache-type-v" "turbo3"
+#     ];
+#   };
 
   # 靜態用戶供 GPU 存取:模組預設 DynamicUser 無 video/render 組,
   # 不能開 /dev/dri;又 Vulkan 著色器編譯需可寫可執行之記憶體,
@@ -256,27 +267,49 @@ in
     extraGroups = [ "video" "render" ];
     description = "llama.cpp server (Vulkan)";
   };
-  systemd.services.llama-cpp = {
-    after = [ "model-download.service" ];
-    requires = [ "model-download.service" ];
-    serviceConfig = {
-      DynamicUser = lib.mkForce false;
-      User = "llama";
-      Group = "llama";
-      MemoryDenyWriteExecute = lib.mkForce false;
-    };
-  };
+  # build10:Qwen 之 systemd 覆寫隨服務停用。
+#   systemd.services.llama-cpp = {
+#     after = [ "model-download.service" ];
+#     requires = [ "model-download.service" ];
+#     serviceConfig = {
+#       DynamicUser = lib.mkForce false;
+#       User = "llama";
+#       Group = "llama";
+#       MemoryDenyWriteExecute = lib.mkForce false;
+#     };
+#   };
 
   # 嵌入:第二 llama-server 實例,nomic Q4_K_M,常駐(熱備),僅供嵌入端點
   # 端點:POST http://cw56-inference:8081/v1/embeddings(亦 /embedding)
-  systemd.services.llama-embeddings = {
-    description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
+  # build10:nomic 嵌入服務停用,後建再啟。
+#   systemd.services.llama-embeddings = {
+#     description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
+#     wantedBy = [ "multi-user.target" ];
+#     after = [ "model-download.service" "network-online.target" ];
+#     requires = [ "model-download.service" ];
+#     wants = [ "network-online.target" ];
+#     serviceConfig = {
+#       ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192";
+#       User = "llama";
+#       Group = "llama";
+#       DynamicUser = false;
+#       MemoryDenyWriteExecute = false;
+#       Restart = "always";
+#       RestartSec = "5";
+#       WorkingDirectory = modelDir;
+#     };
+#   };
+  # Rune:決策模型 llama-server 實例,此構建唯一服役之模型
+  # 端點:llama-server 於 8082 埠;SystemOne 決策協議由 Plexus 側實現,此處僅供原始推理。
+  # Rune 不生文本;其輸出為選項字母之對數概率,由判官協議讀之。
+  systemd.services.llama-rune = {
+    description = "llama-server decision model (Rune 26B-A4B v3, IQ4_XS-dyn)";
     wantedBy = [ "multi-user.target" ];
     after = [ "model-download.service" "network-online.target" ];
     requires = [ "model-download.service" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
-      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192";
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${runeModel} --port ${toString runePort} --host ${llamaHost} -c ${toString runeCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 --swa-full -fa on -b 512 -ub 512";
       User = "llama";
       Group = "llama";
       DynamicUser = false;
@@ -287,8 +320,10 @@ in
     };
   };
 
+
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ llamaPort embedPort ];
+  # build10:唯開 Rune 8082;Qwen 8080 與 nomic 8081 隨服務停用。
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
   # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
