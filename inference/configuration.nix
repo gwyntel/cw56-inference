@@ -1,6 +1,6 @@
 # CW56-58 推理盒:裸機 Vulkan 加速 CPU 推理(llama.cpp + Vega iGPU)。
 # 實機:64G RAM,兩枚同型 1T NVMe 條帶化(RAID 0,btrfs)約 2T。
-# 模型:Rune 26B-A4B 決策模型(IQ4_XS-dyn,唯一服務,8082 埠)。Qwen 與 nomic 此構建停用,留待後建再啟。
+# 模型:Rune 26B-A4B 決策模型(IQ4_XS-dyn,8082 埠) + nomic-embed-text-v1.5 嵌入(8081 埠)。Qwen 此構建停用;SynACK 8084 埠已開,服務待模型下載完再加。
 { config, pkgs, lib, ... }:
 
 let
@@ -12,6 +12,7 @@ let
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
+  synackPort = 8084;             # 決策模型(SynACK)服務之埠(僅 tailnet 可達;模型下載中,服務未加)
   runeCtx = 262144;               # Rune 上下文;取原生全長(舊判官路由限 32768 已廢,盒之 KV 足支)
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
@@ -25,7 +26,7 @@ let
   #     來源 Livesport/rune-26b-a4b-v3-GGUF(決策模型,不生文本;SystemOne 協議在 Plexus 側)。
   #     首啟下載原檔後,嫁接決策元數據與 systemone 模板,得 systemone 本(16,741,366,144 位元組),
   #     服務用嫁接本,原檔留存不動。嫁接腳本與模板見 inference/graft_rune_systemone.py 與 rune-systemone.jinja。
-  #   此構建(build11)唯 Rune 服役;Qwen 與 nomic 停用,首啟亦不下載,後建再啟。
+  #   此構建:Rune 與 nomic 服役;Qwen 停用,首啟亦不下載,後建再啟。SynACK 待模型下載完再加。
   # 烘入規則:僅當快閃盤 >= 50G 時方烘入 ISO;現候選盤 28.7G,故首啟下載。
   qwenModel = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf";
   nomicModel = "nomic-embed-text-v1.5.Q4_K_M.gguf";
@@ -298,25 +299,25 @@ in
 
   # 嵌入:第二 llama-server 實例,nomic Q4_K_M,常駐(熱備),僅供嵌入端點
   # 端點:POST http://cw56-inference:8081/v1/embeddings(亦 /embedding)
-  # build11:nomic 嵌入服務停用,後建再啟。
-#   systemd.services.llama-embeddings = {
-#     description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
-#     wantedBy = [ "multi-user.target" ];
-#     after = [ "model-download.service" "network-online.target" ];
-#     requires = [ "model-download.service" ];
-#     wants = [ "network-online.target" ];
-#     serviceConfig = {
-#       ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192";
-#       User = "llama";
-#       Group = "llama";
-#       DynamicUser = false;
-#       MemoryDenyWriteExecute = false;
-#       Restart = "always";
-#       RestartSec = "5";
-#       WorkingDirectory = modelDir;
-#     };
-#   };
-  # Rune:決策模型 llama-server 實例,此構建唯一服役之模型
+  # build11 曾停用;2026-12-10 再啟(Mac 之嵌入請求有掉,盒補位)。
+  systemd.services.llama-embeddings = {
+    description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "model-download.service" "network-online.target" ];
+    requires = [ "model-download.service" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192 --jinja -np 1 --sleep-idle-seconds 900";
+      User = "llama";
+      Group = "llama";
+      DynamicUser = false;
+      MemoryDenyWriteExecute = false;
+      Restart = "always";
+      RestartSec = "5";
+      WorkingDirectory = modelDir;
+    };
+  };
+  # Rune:決策模型 llama-server 實例,與 nomic 嵌入並列服役
   # 端點:llama-server 於 8082 埠,服 systemone 嫁接本;SystemOne 決策協議由 Plexus 側實現。
   # Rune 不生文本;其輸出為選項字母之對數概率,由判官協議讀之。
   # build11:全原生上下文 262144,單槽(-np 1),去 --swa-full,閒置 15 分鐘眠(--sleep-idle-seconds 900)。
@@ -341,8 +342,8 @@ in
 
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  # 僅開 Rune 8082;Qwen 8080、nomic 8081 與 Kev 8084 隨服務停用(Kev 已撤)。
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort ];
+  # 開 nomic 8081、Rune 8082、SynACK 8084;Qwen 8080 隨服務停用。SynACK 服務未加,唯埠先開。
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ embedPort runePort synackPort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
   # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
