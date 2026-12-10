@@ -12,7 +12,7 @@ let
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
-  runeCtx = 32768;               # Rune 上下文;判官路由上限 32768 Gemma 詞元
+  runeCtx = 262144;               # Rune 上下文;取原生全長(舊判官路由限 32768 已廢,盒之 KV 足支)
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
   # 模型(Q4_K_M,皆 4-bit;來源為 Hugging Face GGUF,首啟下載):
@@ -23,11 +23,17 @@ let
   #     來源 nomic-ai/nomic-embed-text-v1.5-GGUF(官方 nomic-ai)。
   #   Rune 26B-A4B v3 IQ4_XS-dyn:單片,16,741,365,056 位元組(約 16.7 GiB)。
   #     來源 Livesport/rune-26b-a4b-v3-GGUF(決策模型,不生文本;SystemOne 協議在 Plexus 側)。
-  #   此構建(build10)唯 Rune 服役;Qwen 與 nomic 停用,首啟亦不下載,後建再啟。
+  #     首啟下載原檔後,嫁接決策元數據與 systemone 模板,得 systemone 本(16,741,366,144 位元組),
+  #     服務用嫁接本,原檔留存不動。嫁接腳本與模板見 inference/graft_rune_systemone.py 與 rune-systemone.jinja。
+  #   此構建(build11)唯 Rune 服役;Qwen 與 nomic 停用,首啟亦不下載,後建再啟。
   # 烘入規則:僅當快閃盤 >= 50G 時方烘入 ISO;現候選盤 28.7G,故首啟下載。
   qwenModel = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf";
   nomicModel = "nomic-embed-text-v1.5.Q4_K_M.gguf";
   runeModel = "rune-26b-a4b-v3-IQ4_XS-dyn.gguf";
+  runeSystemone = "rune-26b-a4b-v3-IQ4_XS-dyn-systemone.gguf";  # SystemOne 嫁接本(原檔加決策元數據與 systemone 模板,權重不動,較原檔大 1088 位元組)
+  runeSystemoneBytes = 16741366144;  # 嫁接本預期位元組(原檔 16741365056 + 1088)
+  # 嫁接 Rune 為 SystemOne 決策模型:Python 攜 gguf 庫,首啟於下載後嫁接(若嫁接本已齊且大小合,則跳過)。
+  runeGraftPython = pkgs.python3.withPackages (ps: [ ps.gguf ]);
   bakeModels = false;  # 候選快閃盤 28.7G < 50G,故不烘入,首啟下載
 
   # Qwen4 須 llama.cpp b12969+ (PR #33626,2026-12-03);nixpkgs 26.05 之 b9190 不識 qwen4exp,
@@ -83,12 +89,23 @@ let
       ${pkgs.coreutils}/bin/mv "$tmp" "$dest"
       chown llama:llama "$dest"
     }
-    # build10 停用:Qwen 三片與 nomic 不下載(服務亦停),後建再啟。
+    # build11 停用:Qwen 三片與 nomic 不下載(服務亦停),後建再啟。
     # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" 10948032
     # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" 27989660224
     # download "$BASE_QWEN/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" 4897230240
     # download "$BASE_NOMIC/${nomicModel}" "$MODEL_DIR/${nomicModel}" 84106624
     download "$BASE_RUNE/${runeModel}" "$MODEL_DIR/${runeModel}" 16741365056
+    # 嫁接 SystemOne:原檔加決策元數據(gemma4.decision.type=openjev,溫度 2.0)與 systemone 模板,權重不動。
+    # 若嫁接本已齊且大小合,則跳過(重裝留 @models,故多半已齊)。
+    if [ -f "$MODEL_DIR/${runeSystemone}" ] && [ "$(${pkgs.coreutils}/bin/stat -c %s "$MODEL_DIR/${runeSystemone}")" = "${toString runeSystemoneBytes}" ]; then
+      echo "have $MODEL_DIR/${runeSystemone} (${toString runeSystemoneBytes} bytes)"
+    else
+      echo "grafting SystemOne $MODEL_DIR/${runeSystemone}..."
+      ${runeGraftPython}/bin/python ${./graft_rune_systemone.py} "$MODEL_DIR/${runeModel}" ${./rune-systemone.jinja} "$MODEL_DIR/${runeSystemone}"
+      got="$(${pkgs.coreutils}/bin/stat -c %s "$MODEL_DIR/${runeSystemone}")"
+      [ "$got" = "${toString runeSystemoneBytes}" ] || { echo "graft size mismatch: got $got, want ${toString runeSystemoneBytes}"; exit 1; }
+      chown llama:llama "$MODEL_DIR/${runeSystemone}"
+    fi
     echo "all models present in $MODEL_DIR"
   '';
 
@@ -240,7 +257,7 @@ in
   ############ 推理:llama.cpp(Vulkan) ############
   # llama.cpp v1.1.1(Vulkan 後端,GGML_VULKAN),由源編譯(快取無此變體)
   # KV 快取置於 /var/cache/llama-cpp,即條帶卷之根子卷
-  # build10:Qwen 服務停用,後建再啟;Rune 服務見下(llama-rune)。
+  # build11:Qwen 服務停用,後建再啟;Rune 服務見下(llama-rune)。
 #   services.llama-cpp = {
 #     enable = true;
 #     package = llamaVulkan;
@@ -267,7 +284,7 @@ in
     extraGroups = [ "video" "render" ];
     description = "llama.cpp server (Vulkan)";
   };
-  # build10:Qwen 之 systemd 覆寫隨服務停用。
+  # build11:Qwen 之 systemd 覆寫隨服務停用。
 #   systemd.services.llama-cpp = {
 #     after = [ "model-download.service" ];
 #     requires = [ "model-download.service" ];
@@ -281,7 +298,7 @@ in
 
   # 嵌入:第二 llama-server 實例,nomic Q4_K_M,常駐(熱備),僅供嵌入端點
   # 端點:POST http://cw56-inference:8081/v1/embeddings(亦 /embedding)
-  # build10:nomic 嵌入服務停用,後建再啟。
+  # build11:nomic 嵌入服務停用,後建再啟。
 #   systemd.services.llama-embeddings = {
 #     description = "llama-server embeddings (nomic-embed-text-v1.5, hot)";
 #     wantedBy = [ "multi-user.target" ];
@@ -300,8 +317,9 @@ in
 #     };
 #   };
   # Rune:決策模型 llama-server 實例,此構建唯一服役之模型
-  # 端點:llama-server 於 8082 埠;SystemOne 決策協議由 Plexus 側實現,此處僅供原始推理。
+  # 端點:llama-server 於 8082 埠,服 systemone 嫁接本;SystemOne 決策協議由 Plexus 側實現。
   # Rune 不生文本;其輸出為選項字母之對數概率,由判官協議讀之。
+  # build11:全原生上下文 262144,單槽(-np 1),去 --swa-full,閒置 15 分鐘眠(--sleep-idle-seconds 900)。
   systemd.services.llama-rune = {
     description = "llama-server decision model (Rune 26B-A4B v3, IQ4_XS-dyn)";
     wantedBy = [ "multi-user.target" ];
@@ -309,7 +327,7 @@ in
     requires = [ "model-download.service" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
-      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${runeModel} --port ${toString runePort} --host ${llamaHost} -c ${toString runeCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 --swa-full -fa on -b 512 -ub 512";
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${runeSystemone} --alias Surogate/Rune-26B-A4B --port ${toString runePort} --host ${llamaHost} -c ${toString runeCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900";
       User = "llama";
       Group = "llama";
       DynamicUser = false;
@@ -322,7 +340,7 @@ in
 
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  # build10:唯開 Rune 8082;Qwen 8080 與 nomic 8081 隨服務停用。
+  # build11:唯開 Rune 8082;Qwen 8080 與 nomic 8081 隨服務停用。
   networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
