@@ -13,6 +13,9 @@ let
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
   runeCtx = 262144;               # Rune 上下文;取原生全長(舊判官路由限 32768 已廢,盒之 KV 足支)
+  kevPort = 8084;                # 決策模型(Kev-4B)服務之埠(僅 tailnet 可達)
+  kevCtx = 65536;                # Kev-4B 上下文;64k(模型於 8k 驗證,32k 驗證已成:召回與充分性持平,接地落後)
+  kevModel = "Kev-4B-Q4_K_M.gguf";  # Kev-4B Q4_K_M,約 3GB,4B 密 Qwen3.5-4B,原生 SystemOne;已在 @models,服務僅引用不下載
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
   # 模型(Q4_K_M,皆 4-bit;來源為 Hugging Face GGUF,首啟下載):
@@ -338,10 +341,32 @@ in
     };
   };
 
+  # Kev-4B:決策模型 llama-server 實例,4B 密(dense) Qwen3.5-4B,原生 SystemOne
+  # 端點:llama-server 於 8084 埠,服 Kev-4B-Q4_K_M.gguf;模型已在 @models,服務僅引用不下載。
+  # build12:新增;與 Rune 並行,供 Plexus kev-4b 別名。旗標與現行 ad-hoc 服務一致
+  # (-c 65536 -ngl 99 turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900)。
+  systemd.services.llama-kev = {
+    description = "llama-server decision model (Kev-4B, Q4_K_M)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "model-download.service" "network-online.target" ];
+    requires = [ "model-download.service" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${kevModel} --alias Kev-4B --port ${toString kevPort} --host ${llamaHost} -c ${toString kevCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900";
+      User = "llama";
+      Group = "llama";
+      DynamicUser = false;
+      MemoryDenyWriteExecute = false;
+      Restart = "always";
+      RestartSec = "5";
+      WorkingDirectory = modelDir;
+    };
+  };
+
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  # build11:唯開 Rune 8082;Qwen 8080 與 nomic 8081 隨服務停用。
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort ];
+  # build12:開 Rune 8082 與 Kev 8084;Qwen 8080 與 nomic 8081 隨服務停用。
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort kevPort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
   # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
@@ -368,15 +393,16 @@ in
     };
   };
 
-  ############ 燈:一盞 Blynclight 顯 Speedify 之態 ############
-  # 燈一留於 clockie 作車充狀態燈,本盒不碰;本盒僅燈二(Speedify 專用)。
-  # 燈號(待主人確認):
-  #   綠恆亮 = 已連線,2+ 條鏈路啟用,網際網路通
-  #   藍恆亮 = 已連線,1 條鏈路啟用,網際網路通
-  #   琥珀恆亮 = 已連線但網際網路不通,或帳戶超量(OVERLIMIT)
-  #   琥珀閃爍 = 連線中(connecting / auto-connecting / logging in)
-  #   紅恆亮 = 未連線(logged out / disconnecting / unknown),或守護行程無回應
+  ############ 燈:一盞 Blynclight 顯 Bondi 關之態 ############
+  # 燈一留於 clockie 作車充狀態燈,本盒不碰;本盒僅燈二(Bondi 專用)。
+  # 燈號(Gwyneth 於 2026-12-10 確認,映 Bondi 之 Speedify):
+  #   綠恆亮 = Bondi 已連線,1 條鏈路啟用
+  #   藍恆亮 = Bondi 已連線,2+ 條鏈路啟用
+  #   琥珀恆亮 = Bondi 已連線但網際網路不通,或帳戶超量(OVERLIMIT),或鏈路數讀不到
+  #   琥珀閃爍 = Bondi 連線中(connecting / auto-connecting / logging in)
+  #   紅恆亮 = Bondi 未連線(logged out / disconnecting / unknown),或 Bondi 無回應(SSH 不通/鑰匙未備),或已連線但 0 條鏈路
   #   燈滅 = 燈未接上,或寫入 HID 失敗
+  # 狀態來源:經 SSH 至 Bondi(root@100.127.8.57)行 speedify_cli;鑰匙見 blynclight_status.py 頂之 TODO。
   # Embrava Blynclight Standard (2c0d:000c)、Plus (2c0d:0010) 及 Mini (21a7:1018)
   # 編號符號連結:/dev/blynclight0(依 hidraw 之序)
   users.groups.blynclight = { };
@@ -395,11 +421,11 @@ in
   environment.etc."blynclight/blynclight_status.py".source = ./blynclight_status.py;
 
   systemd.services.blynclight-status = {
-    description = "BlyncLight Speedify status light (single light)";
+    description = "BlyncLight Bondi gateway status light (single light)";
     wantedBy = [ "multi-user.target" ];
     after = [ "speedify.service" ];
     wants = [ "speedify.service" ];
-    # 以 root 行之:須達 Speedify 守護行程之本地介面,又須寫 HID。
+    # 以 root 行之:須 SSH 至 Bondi,又須寫 HID。鑰匙見 blynclight_status.py 頂之 TODO。
     serviceConfig = {
       ExecStart = "${pkgs.python3}/bin/python /etc/blynclight/blynclight_status.py";
       Restart = "always";
@@ -407,7 +433,10 @@ in
       StateDirectory = "blynclight";
     };
     environment = {
-      SPEEDIFY_CLI = "${speedify}/bin/speedify_cli";
+      BONDI_HOST = "100.127.8.57";
+      BONDI_USER = "root";
+      BONDI_SSH_KEY = "/var/lib/blynclight/bondi_key";
+      BONDI_SSH = "${pkgs.openssh}/bin/ssh";
     };
   };
 
