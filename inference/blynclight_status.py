@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # BlyncLight 狀態燈:讀取 Speedify 黏合 VPN 狀態,驅動一盞燈。
 # 單燈(Speedify 專用),燈一留於 clockie 作車充狀態燈,本盒不碰。
-# 燈號(待 Gwyneth 確認):
-#   綠恆亮 = Speedify 已連線,2+ 條鏈路啟用,網際網路通
-#   藍恆亮 = Speedify 已連線,1 條鏈路啟用,網際網路通
-#   琥珀恆亮 = Speedify 已連線但網際網路不通,或帳戶超量(OVERLIMIT)
+# 燈號(Gwyneth 於 2026-12-10 確認):
+#   綠恆亮 = Speedify 已連線,1 條鏈路啟用,網際網路通
+#   藍恆亮 = Speedify 已連線,2+ 條鏈路啟用,網際網路通
+#   琥珀恆亮 = Speedify 已連線但網際網路不通,或帳戶超量(OVERLIMIT),或鏈路數讀不到
 #   琥珀閃爍 = Speedify 連線中(connecting / auto-connecting / logging in)
-#   紅恆亮 = Speedify 未連線(logged out / disconnecting / unknown),或守護行程無回應
+#   紅恆亮 = Speedify 未連線(logged out / disconnecting / unknown),或守護行程無回應,或已連線但 0 條鏈路
 #   燈滅 = 燈未接上,或寫入 HID 失敗
 # 狀態來源:
 #   speedify_cli state        -> {"state": "CONNECTED"} 等
@@ -133,12 +133,12 @@ def decide():
     if not internet_up():
         return AMBER, False
     if links is None:
-        return GREEN, False  # 連線且通網,鏈路數讀不到時以綠色示意
+        return AMBER, False  # 連線且通網,鏈路數讀不到,未知以琥珀示意
     if links >= 2:
-        return GREEN, False
-    if links == 1:
         return BLUE, False
-    return AMBER, True  # 已連線但 0 條鏈路,異常
+    if links == 1:
+        return GREEN, False
+    return RED, False  # 已連線但 0 條鏈路,未黏合
 
 
 def main():
