@@ -13,9 +13,6 @@ let
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
   runeCtx = 262144;               # Rune 上下文;取原生全長(舊判官路由限 32768 已廢,盒之 KV 足支)
-  kevPort = 8084;                # 決策模型(Kev-4B)服務之埠(僅 tailnet 可達)
-  kevCtx = 65536;                # Kev-4B 上下文;64k(模型於 8k 驗證,32k 驗證已成:召回與充分性持平,接地落後)
-  kevModel = "Kev-4B-Q4_K_M.gguf";  # Kev-4B Q4_K_M,約 3GB,4B 密 Qwen3.5-4B,原生 SystemOne;已在 @models,服務僅引用不下載
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
   # 模型(Q4_K_M,皆 4-bit;來源為 Hugging Face GGUF,首啟下載):
@@ -341,32 +338,11 @@ in
     };
   };
 
-  # Kev-4B:決策模型 llama-server 實例,4B 密(dense) Qwen3.5-4B,原生 SystemOne
-  # 端點:llama-server 於 8084 埠,服 Kev-4B-Q4_K_M.gguf;模型已在 @models,服務僅引用不下載。
-  # build12:新增;與 Rune 並行,供 Plexus kev-4b 別名。旗標與現行 ad-hoc 服務一致
-  # (-c 65536 -ngl 99 turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900)。
-  systemd.services.llama-kev = {
-    description = "llama-server decision model (Kev-4B, Q4_K_M)";
-    wantedBy = [ "multi-user.target" ];
-    after = [ "model-download.service" "network-online.target" ];
-    requires = [ "model-download.service" ];
-    wants = [ "network-online.target" ];
-    serviceConfig = {
-      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${kevModel} --alias Kev-4B --port ${toString kevPort} --host ${llamaHost} -c ${toString kevCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900";
-      User = "llama";
-      Group = "llama";
-      DynamicUser = false;
-      MemoryDenyWriteExecute = false;
-      Restart = "always";
-      RestartSec = "5";
-      WorkingDirectory = modelDir;
-    };
-  };
 
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
-  # build12:開 Rune 8082 與 Kev 8084;Qwen 8080 與 nomic 8081 隨服務停用。
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort kevPort ];
+  # 僅開 Rune 8082;Qwen 8080、nomic 8081 與 Kev 8084 隨服務停用(Kev 已撤)。
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ runePort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
   # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
