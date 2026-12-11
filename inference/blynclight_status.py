@@ -14,24 +14,14 @@
 #   真實上行 = connected:true 且 adapter 非 speedify(虛擬隧道介面)且 connectionID 非 %proxy/%share
 #   (stats 含 %proxy/%share 之子連線與 speedify 虛擬介面,皆不計;stats 1 秒可吐多樣本,取最後一樣本,勿加總)
 # SSH 認證:
-#   本盒以 BONDI_SSH_KEY 之鑰匙 SSH 至 Bondi(root)。鑰匙須先備妥,見下 TODO。
-# TODO(Bondi SSH key — 須主人確認後設,勿自鑄):
-#   1. 於本盒生一專用鑰匙(以 root 行之):
-#        ssh-keygen -t ed25519 -f /var/lib/blynclight/bondi_key -N ""
-#      私鑰 600,公鑰 bondi_key.pub。
-#   2. 將公鑰加入 Bondi 之 root authorized_keys,兩處皆要:
-#      a. 即時:Bondi 上 /root/.ssh/authorized_keys 添一行公鑰。
-#      b. 持久:/home/hermes/projects/speedify-vm/hosts/bondi.nix 之
-#         users.users.root.openssh.authorizedKeys.keys 添公鑰,再重建 Bondi,
-#         否則 Bondi 重建後鑰匙失。
-#   3. 於本盒驗之:
-#        ssh -i /var/lib/blynclight/bondi_key root@100.127.8.57 speedify_cli state
-#      應返 {"state": "CONNECTED"}。
-#   鑰匙未備時,讀取皆返 None,燈顯紅(Bondi 無回應),日誌留一警示。
+#   本盒以 BONDI_SSH_KEY 之鑰匙 SSH 至 Bondi(root)。鑰匙已備妥(2026-12-10, Claire):
+#   /var/lib/blynclight/bondi_key;公鑰已入 Bondi 即時 authorized_keys 及
+#   speedify-vm flake hosts/bondi.nix(重建後仍在)。鑰匙未備時讀取皆返 None,燈顯紅。
 # HID 協定(Embrava,9 位元組輸出報告,無報告 ID):
 #   byte0=0x00, byte1=R, byte2=B, byte3=G, byte4=0x08(亮)/0x09(滅),
 #   byte5=0x00, byte6=0x94, byte7=0xff, byte8=0x22
 # 每 3 秒輪詢一次,狀態改變才寫燈;閃爍以 1 秒為週期。
+import glob
 import json
 import os
 import stat
@@ -39,7 +29,56 @@ import subprocess
 import sys
 import time
 
-HID_DEV = os.environ.get("BLYNCLIGHT_DEV", "/dev/blynclight0")
+# 已知 Embrava 燈之 USB VID/PID(十六進字串,小寫):
+#   Standard 2c0d:0001、Plus(舊) 2c0d:000c、Plus(新,BLYNCUSB40S) 2c0d:0010、
+#   Mini 21a7:1018。hidraw 編號依列舉之序而變,勿寫死 /dev/blynclight0。
+EMBRAVA_IDS = {("2c0d", "0001"), ("2c0d", "000c"), ("2c0d", "0010"), ("21a7", "1018")}
+
+
+def _is_char_device(path):
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _hidraw_usb_ids(name):
+    """由 /sys/class/hidraw/<name>/device 向上尋 USB 設備,回傳 (idVendor, idProduct)
+    (小寫字串);尋無回傳 (None, None)。"""
+    p = os.path.realpath(f"/sys/class/hidraw/{name}/device")
+    while p and p != "/":
+        try:
+            with open(os.path.join(p, "idVendor")) as f:
+                vendor = f.read().strip().lower()
+            with open(os.path.join(p, "idProduct")) as f:
+                product = f.read().strip().lower()
+            return vendor, product
+        except OSError:
+            pass
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return None, None
+
+
+def find_light():
+    """解析燈之 HID 設備路徑;無燈回傳 None。
+    順序:BLYNCLIGHT_DEV 環境變數(須為字符設備) → /dev/blynclight* →
+    掃 /dev/hidraw*,按 /sys 之 idVendor/idProduct 比對已知 Embrava 燈。"""
+    env = os.environ.get("BLYNCLIGHT_DEV")
+    if env and _is_char_device(env):
+        return env
+    for path in sorted(glob.glob("/dev/blynclight*")):
+        if _is_char_device(path):
+            return path
+    for path in sorted(glob.glob("/dev/hidraw*")):
+        vendor, product = _hidraw_usb_ids(os.path.basename(path))
+        if (vendor, product) in EMBRAVA_IDS:
+            return path
+    return None
+
+
 BONDI_HOST = os.environ.get("BONDI_HOST", "100.127.8.57")
 BONDI_USER = os.environ.get("BONDI_USER", "root")
 BONDI_SSH_KEY = os.environ.get("BONDI_SSH_KEY", "/var/lib/blynclight/bondi_key")
@@ -61,18 +100,16 @@ def hid_report(rgb, on):
 
 
 def write_light(rgb, on=True):
-    # 燈未接上時,/dev/blynclight0 不存;徑開寫會在 /dev 生一尋常檔,
-    # 致 udev 後不能建符號連結,且寫入永沉於檔中而燈不亮。故先驗其為字符設備。
-    try:
-        mode = os.stat(HID_DEV).st_mode
-    except OSError:
-        return False
-    if not stat.S_ISCHR(mode):
+    """寫燈;成功回傳所用設備路徑,失敗回傳 False。每次寫入皆重新解析設備,
+    故重插或重編號後無須重啟即拾回。徑開寫不存在之節點會在 /dev 生一尋常檔,
+    致 udev 後不能建符號連結,且寫入永沉於檔中而燈不亮。故先驗其為字符設備。"""
+    dev = find_light()
+    if dev is None:
         return False
     try:
-        with open(HID_DEV, "wb") as f:
+        with open(dev, "wb") as f:
             f.write(hid_report(rgb, on))
-        return True
+        return dev
     except OSError:
         return False
 
@@ -163,11 +200,12 @@ def decide():
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
     if not os.path.isfile(BONDI_SSH_KEY):
-        print(f"blynclight: Bondi SSH key missing at {BONDI_SSH_KEY} — see TODO in blynclight_status.py; light shows red until set up", file=sys.stderr, flush=True)
+        print(f"blynclight: Bondi SSH key missing at {BONDI_SSH_KEY} — light shows red until set up", file=sys.stderr, flush=True)
     current = None  # (rgb, blink)
     blink_on = True
     last_blink = time.monotonic()
     warned_missing = False
+    last_dev = None
     while True:
         rgb, blink = decide()
         now = time.monotonic()
@@ -175,8 +213,14 @@ def main():
             current = (rgb, blink)
             blink_on = True
             last_blink = now
-            if not write_light(rgb, True) and not warned_missing:
-                print(f"blynclight: no HID device at {HID_DEV} — light not connected?", file=sys.stderr, flush=True)
+            dev = write_light(rgb, True)
+            if dev:
+                if dev != last_dev:
+                    print(f"blynclight: HID device at {dev}", file=sys.stderr, flush=True)
+                    last_dev = dev
+                warned_missing = False
+            elif not warned_missing:
+                print("blynclight: no HID device — light not connected?", file=sys.stderr, flush=True)
                 warned_missing = True
         elif blink and now - last_blink >= BLINK_INTERVAL:
             blink_on = not blink_on

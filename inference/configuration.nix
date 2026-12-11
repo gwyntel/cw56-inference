@@ -380,8 +380,8 @@ in
   #   紅恆亮 = Bondi 未連線(logged out / disconnecting / unknown),或 Bondi 無回應(SSH 不通/鑰匙未備),或已連線但 0 條鏈路
   #   燈滅 = 燈未接上,或寫入 HID 失敗
   # 狀態來源:經 SSH 至 Bondi(root@100.127.8.57)行 speedify_cli;鑰匙見 blynclight_status.py 頂之 TODO。
-  # Embrava Blynclight Standard (2c0d:000c)、Plus (2c0d:0010) 及 Mini (21a7:1018)
-  # 編號符號連結:/dev/blynclight0(依 hidraw 之序)
+  # Embrava Blynclight Standard (2c0d:0001)、Plus(舊,2c0d:000c)、Plus(新,2c0d:0010) 及 Mini (21a7:1018)
+  # 編號符號連結:/dev/blynclightN(依 hidraw 之序);服務以 VID/PID 自尋,勿寫死編號
   users.groups.blynclight = { };
   users.users.blynclight = {
     isSystemUser = true;
@@ -390,6 +390,7 @@ in
   };
 
   services.udev.extraRules = ''
+    SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2c0d", ATTRS{idProduct}=="0001", SYMLINK+="blynclight%n", MODE="0660", GROUP="blynclight"
     SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2c0d", ATTRS{idProduct}=="000c", SYMLINK+="blynclight%n", MODE="0660", GROUP="blynclight"
     SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2c0d", ATTRS{idProduct}=="0010", SYMLINK+="blynclight%n", MODE="0660", GROUP="blynclight"
     SUBSYSTEM=="hidraw", ATTRS{idVendor}=="21a7", ATTRS{idProduct}=="1018", SYMLINK+="blynclight%n", MODE="0660", GROUP="blynclight"
