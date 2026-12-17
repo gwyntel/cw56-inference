@@ -187,6 +187,53 @@ then reboots. Install log is saved to `EFIBOOT/autoinstall.log` on the stick.
 - `bakeModels` — false (download on first boot). Only set true with a
   >= 50 GB flash drive (baking path not yet implemented).
 
+## Time Machine (Requiem → this box)
+
+`inference/timemachine.nix` makes the box a Time Machine-over-SMB
+destination (Samba `vfs_fruit` + Avahi `_adisk._tcp`) for Requiem. It does
+not impersonate a Time Capsule: AFP is removed in macOS 27, and a model
+string would only change the Finder icon. Backups live in the
+`@timemachine` subvolume mounted at `/srv/timemachine`, preserved across
+reinstalls like `@models`. **RAID 0 caveat:** either NVMe dying loses the
+backup with everything else — this is a convenience/history backup, not a
+sole copy.
+
+Knobs at the top of `inference/timemachine.nix`: share name
+(`TimeMachine`), reported cap (`tmMaxSize`, default `1000G` — reporting
+only, it reserves nothing, so keep an eye on volume usage; Requiem
+used 654Gi of 926Gi on 2026-12-17, so this is ~1.5× used), and the allowed LAN
+(`192.168.86.0/24`, the att384 Nest WiFi; tailnet `100.64.0.0/10` is also
+allowed). Samba < 4.22.6 refuses to build (bug 15926 breaks Time Machine).
+
+One-time prep on the already-installed box (fresh installs get
+`@timemachine` from the installer):
+
+```bash
+# create the subvolume if missing
+sudo mkdir -p /run/btrfs-top
+sudo mount -t btrfs -o subvolid=5 /dev/disk/by-label/nixos /run/btrfs-top
+[ -d /run/btrfs-top/@timemachine ] || sudo btrfs subvolume create /run/btrfs-top/@timemachine
+sudo umount /run/btrfs-top
+# rebuild/switch as usual, then set the SMB password (unique, not a login password;
+# it lives in passdb.tdb, survives rebuilds, and is a delete-my-backups credential)
+sudo smbpasswd -a tmbackup
+systemctl status samba-smbd avahi-daemon
+sudo testparm -s
+```
+
+On Requiem, while on att384: System Settings → General → Time Machine →
+Add Backup Disk → `TimeMachine`, tick **Encrypt backup** (the CLI
+`tmutil setdestination` path creates an *unencrypted* destination), and
+authenticate as `tmbackup`. Bonjour discovery is LAN-only; check
+`tmutil destinationinfo` afterwards — if the recorded host is the
+`.local` name, backups only run at home. To also back up away, the
+destination must be recorded under the MagicDNS name
+(`cw56-inference-1.nebulosa-bass.ts.net`, confirm with `tailscale
+status`); never add the same share twice under two hostnames. First
+backup wired/at home on AC power; verify with a second incremental
+backup, Verify Backups (Option-click the Time Machine menu icon), and a
+real file restore before trusting it.
+
 ## USB / NFS (future)
 
 Nothing is implemented for NFS now, and nothing blocks it: `usb_storage`
