@@ -202,8 +202,22 @@ Knobs at the top of `inference/timemachine.nix`: share name
 (`TimeMachine`), reported cap (`tmMaxSize`, default `1000G` — reporting
 only, it reserves nothing, so keep an eye on volume usage; Requiem
 used 654Gi of 926Gi on 2026-12-17, so this is ~1.5× used), and the allowed LAN
-(`192.168.86.0/24`, the att384 Nest WiFi; tailnet `100.64.0.0/10` is also
-allowed). Samba < 4.22.6 refuses to build (bug 15926 breaks Time Machine).
+(`192.168.86.0/24`, the att384 Nest WiFi; on the tailnet only Requiem's
+own IP `100.75.192.109` is allowed, not the whole CGNAT range — update
+`requiemTailnet` if it ever changes). Samba < 4.22.6 refuses to build
+(bug 15926 breaks Time Machine).
+
+**Quota is reporting-only:** `tmMaxSize` reserves and enforces nothing, so
+the sparsebundle can in principle grow past it and starve `@models`/root
+on the shared RAID 0 volume. Watch volume usage (`btrfs filesystem usage
+/`); btrfs qgroup limits were deliberately not enabled (quota accounting
+costs performance, and a hard qgroup cap fails backups mid-run instead of
+letting Time Machine thin its own history).
+
+**After a reinstall:** `@timemachine` and the backups survive, and
+`tmbackup`'s uid/gid are pinned (971) so ownership still matches — but
+Samba's `passdb.tdb` lives in `@` and is lost, so re-run
+`sudo smbpasswd -a tmbackup` before the next backup.
 
 One-time prep on the already-installed box (fresh installs get
 `@timemachine` from the installer):
@@ -215,7 +229,7 @@ sudo mount -t btrfs -o subvolid=5 /dev/disk/by-label/nixos /run/btrfs-top
 [ -d /run/btrfs-top/@timemachine ] || sudo btrfs subvolume create /run/btrfs-top/@timemachine
 sudo umount /run/btrfs-top
 # rebuild/switch as usual, then set the SMB password (unique, not a login password;
-# it lives in passdb.tdb, survives rebuilds, and is a delete-my-backups credential)
+# it lives in passdb.tdb, survives rebuilds but NOT reinstalls, and is a delete-my-backups credential)
 sudo smbpasswd -a tmbackup
 systemctl status samba-smbd avahi-daemon
 sudo testparm -s

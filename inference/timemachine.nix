@@ -9,8 +9,9 @@ let
   # 可調之參(主人在此易之即可)
   tmDir = "/srv/timemachine";        # 備份所在(@timemachine 子卷掛於此;內僅容 sparsebundle)
   tmShare = "TimeMachine";           # SMB 共享名;Avahi dk0 之 adVN 須與此一字不差
-  tmMaxSize = "1000G";               # 報予 Time Machine 之上限(僅報數,不留空;Requiem 2026-12-17 已用 654Gi,此約一點五倍)
+  tmMaxSize = "1000G";               # 報予 Time Machine 之上限(僅報數,不留空、不強制;Requiem 2026-12-17 已用 654Gi,此約一點五倍。sparsebundle 實可漲逾此而餓 @models/@,故須監卷用量,見 README;未開 btrfs quota,因其有性能代價且 qgroup 限額會使備份中途硬敗)
   lanSubnet = "192.168.86.0/24";     # att384 之 Nest WiFi;Requiem 與本盒同此網段方得直連發現
+  requiemTailnet = "100.75.192.109"; # Requiem 之 tailnet IP(2026-12-17 tailscale status);僅此一機,非全 tailnet
 in
 {
   # Samba 4.22.0–4.22.5 有 bug 15926,壞 Time Machine 之 sparsebundle 改名;4.22.6 方修。
@@ -23,9 +24,11 @@ in
   ];
 
   # 專用戶:僅擁備份,不登入、不入 wheel。SMB 密碼另設(smbpasswd),與 Unix 密碼不通。
-  users.groups.tmbackup = { };
+  # uid/gid 釘死勿改:重裝留 @timemachine,sparsebundle 權 0600 屬舊 uid;uid 若漂移,新系統讀不得舊備份。
+  users.groups.tmbackup.gid = 971;
   users.users.tmbackup = {
     isSystemUser = true;
+    uid = 971;
     group = "tmbackup";
     home = tmDir;
     shell = "/run/current-system/sw/bin/nologin";
@@ -67,8 +70,8 @@ in
         "fruit:aapl" = "yes";
         "fruit:metadata" = "stream";
         "fruit:model" = "MacSamba";  # 不冒 Time Capsule;冒之僅易 Finder 圖示,無實益
-        # 僅容 att384 之 LAN 與 tailnet;餘皆拒
-        "hosts allow" = "${lanSubnet} 100.64.0.0/10 127.0.0.1 ::1";
+        # 僅容 att384 之 LAN(DHCP 未釘,故留網段)與 Requiem 一機之 tailnet IP;餘皆拒
+        "hosts allow" = "${lanSubnet} ${requiemTailnet} 127.0.0.1 ::1";
         "hosts deny" = "0.0.0.0/0 ::/0";
       };
       "${tmShare}" = {

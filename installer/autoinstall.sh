@@ -174,12 +174,13 @@ if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs
     log "deleting old @ (root) subvolume"
     if delete_subvol_tree /run/btrfs-top @; then
       REUSE_OK=1
-    elif [ "$KEEP_MODELS" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@models 2>/dev/null)" ]; then
-      # @ 刪不得,且 @models 已有模型:勿抹卷,明敗以護模型
-      die "cannot delete old @ subvolume and @models has models — refusing to wipe (see log)"
+    elif { [ "$KEEP_MODELS" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@models 2>/dev/null)" ]; } \
+      || { [ "$KEEP_TM" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@timemachine 2>/dev/null)" ]; }; then
+      # @ 刪不得,且 @models 有模型或 @timemachine 有備份:勿抹卷,明敗以護之(備份尤不可失)
+      die "cannot delete old @ subvolume and @models/@timemachine is non-empty — refusing to wipe (see log)"
     else
-      # @ 刪不得,然 @models 空無模型:棄舊卷重建之,模型可重下
-      log "@ cannot be deleted and @models is empty — wiping volume and recreating"
+      # @ 刪不得,然 @models 與 @timemachine 皆空:棄舊卷重建之,無所失
+      log "@ cannot be deleted and @models/@timemachine are empty — wiping volume and recreating"
       umount /run/btrfs-top
       rmdir /run/btrfs-top 2>/dev/null || true
       KEEP_MODELS=0
