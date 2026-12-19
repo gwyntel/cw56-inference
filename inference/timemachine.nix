@@ -44,9 +44,10 @@ in
   };
   # 掛點與子卷根之權:僅 tmbackup 可入。加密之 sparsebundle 不可壓,故不開壓縮;
   # COW 留之(校驗重於速,NVMe 條帶不懼碎片),勿加 nodatacow。
-  systemd.tmpfiles.rules = [
-    "d ${tmDir} 0700 tmbackup tmbackup -"
-  ];
+  # 權不以 tmpfiles 定之:啟用之時 tmpfiles 先於掛載而行,所定者乃根子卷之掛點目錄,
+  # 子卷一掛,其根仍 755 root:root,tmbackup 不得寫(2026-12-18 首部署親見,手改之)。
+  # 故改置 smbd 之 ExecStartPre(見下):RequiresMountsFor 保掛載必在 smbd 啟前,
+  # 次序由構而正,每啟必正其權,重裝亦然。
 
   services.samba = {
     enable = true;
@@ -95,6 +96,12 @@ in
 
   # 子卷未掛則 smbd 不啟:免備份誤落根子卷(@),重裝即失。
   systemd.services.samba-smbd.unitConfig.RequiresMountsFor = [ tmDir ];
+  # 每啟 smbd 先正子卷根之權(緣由見上 tmpfiles 之戒);「+」者以 root 行之,
+  # 不受服務自身權限所限。掛載既保在先,所改必子卷根,非根子卷之掛點目錄。
+  systemd.services.samba-smbd.serviceConfig.ExecStartPre = [
+    "+${pkgs.coreutils}/bin/chown tmbackup:tmbackup ${tmDir}"
+    "+${pkgs.coreutils}/bin/chmod 0700 ${tmDir}"
+  ];
 
   # Bonjour 宣告:_smb 與 _adisk 同名並出,Requiem 方於「加入備份磁碟」見之。
   # adVF=0x82:0x02 為 SMB,0x80 為許 Time Machine。_adisk 之 9 埠乃虛位。
