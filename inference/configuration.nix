@@ -12,7 +12,8 @@ let
   llamaPort = 8080;              # 主模型(Qwen)推理服務之埠(僅 tailnet 可達)
   embedPort = 8081;              # 嵌入(nomic)服務之埠(僅 tailnet 可達)
   runePort = 8082;               # 決策模型(Rune)服務之埠(僅 tailnet 可達)
-  synackPort = 8084;             # 決策模型(SynACK)服務之埠(僅 tailnet 可達;模型下載中,服務未加)
+  synackPort = 8084;
+  joeyPort = 8086;  # joey-1 Q4_K_M decision model (replaces Clef)             # 決策模型(SynACK)服務之埠(僅 tailnet 可達;模型下載中,服務未加)
   runeCtx = 262144;               # Rune 上下文;取原生全長(舊判官路由限 32768 已廢,盒之 KV 足支)
   llamaHost = "0.0.0.0";         # 監聽全部介面,防火牆僅放行 tailscale0
 
@@ -307,7 +308,7 @@ in
     requires = [ "model-download.service" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
-      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} -c 8192 --jinja -np 1 --sleep-idle-seconds 900";
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${nomicModel} --embedding --port ${toString embedPort} --host ${llamaHost} --alias nomic-embed-text-v1.5 --pooling mean -c 32768 -b 8192 -ub 8192 --rope-scaling yarn --rope-freq-scale 0.25 --yarn-orig-ctx 2048 --jinja -np 4 --sleep-idle-seconds 900";
       User = "llama";
       Group = "llama";
       DynamicUser = false;
@@ -328,7 +329,7 @@ in
     requires = [ "model-download.service" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
-      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${runeSystemone} --alias Surogate/Rune-26B-A4B --port ${toString runePort} --host ${llamaHost} -c ${toString runeCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 -fa on -b 512 -ub 512 --jinja -np 1 --sleep-idle-seconds 900";
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/${runeSystemone} --alias Surogate/Rune-26B-A4B --port ${toString runePort} --host ${llamaHost} -c ${toString runeCtx} -ngl ${toString gpuLayers} --cache-type-k turbo3 --cache-type-v turbo3 -fa on -b 16384 -ub 16384 --jinja -np 1 --sleep-idle-seconds 900";
       User = "llama";
       Group = "llama";
       DynamicUser = false;
@@ -343,7 +344,21 @@ in
 
   # 防火牆:推理埠僅 tailnet 可達(不開於 LAN 四口)
   # 開 nomic 8081、Rune 8082、SynACK 8084;Qwen 8080 隨服務停用。SynACK 服務未加,唯埠先開。
-  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ embedPort runePort synackPort ];
+
+  systemd.services.llama-joey = {
+    description = "llama-server decision model (joey-1 Q4_K_M, SystemOne)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      ExecStart = "${llamaVulkan}/bin/llama-server -m ${modelDir}/joey-1-Q4_K_M.gguf --mmproj ${modelDir}/mmproj-joey-1-Q8_0.gguf --alias joey-1 --port ${toString joeyPort} --host ${llamaHost} -c 16384 -b 8192 -ub 8192 -ngl ${toString gpuLayers} -fa on --jinja -np 1 --sleep-idle-seconds 900";
+      User = "llama"; Group = "llama"; DynamicUser = false;
+      MemoryDenyWriteExecute = false; Restart = "always"; RestartSec = "5";
+      WorkingDirectory = modelDir;
+    };
+  };
+
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ embedPort runePort synackPort joeyPort ];
 
   ############ Speedify:黏合 VPN(四口 i226 之多鏈路) ############
   # 專有軟體,取官方 .deb(17.3.0-12956)以 autoPatchelf 包之。
