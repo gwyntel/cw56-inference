@@ -91,8 +91,8 @@ Built and validated on pve1 (build LXC `pct 130` `nixbuild2` — disposable).
   connected; Tailscale keeps its own 100.64/10 route, so SSH over Tailscale
   works whether Speedify is up or down.
 - **Light:** ONE BlyncLight on USB (light #2), driven by `blynclight-status`
-  (local Speedify status, no MQTT). Light #1 stays on clockie as the car
-  charger status light — untouched. See "Light" below.
+  (Bondi gateway Speedify status over SSH, no MQTT). Light #1 stays on
+  clockie as the car charger status light — untouched. See "Light" below.
 
 ## Disk layout (what the installer creates)
 
@@ -109,26 +109,38 @@ kernel parameter `cw56.force=1` or by deleting the marker file. Unplug the
 stick after install: if the firmware boots USB first, the machine will
 reinstall instead of booting the system.
 
-## Light (proposed mapping — confirm with Gwyneth)
+## Light
 
-Single light (`/dev/blynclight0`), Speedify-only:
+Single light (found by USB VID/PID, e.g. `/dev/blynclight4`), mirroring the
+Bondi gateway's Speedify bonding state. Mapping confirmed by Gwyneth
+2026-12-10, trash-day idle colors added 2026-12-19:
 
-- solid green — Speedify CONNECTED, 2+ links active, internet up
-- solid blue — Speedify CONNECTED, 1 link active, internet up
-- solid amber — Speedify CONNECTED but internet down, or account OVERLIMIT
-- amber blinking — Speedify CONNECTING / AUTO_CONNECTING / LOGGING_IN
-- solid red — Speedify disconnected (LOGGED_OUT / DISCONNECTING / UNKNOWN),
-  or the daemon not responding
+- solid yellow — Bondi CONNECTED, 1 link active, next trash pickup
+  includes Recycling
+- solid purple — Bondi CONNECTED, 1 link active, next trash pickup does
+  not include Recycling (garbage/yard-debris week)
+- solid green — Bondi CONNECTED, 1 link active, trash data stale or
+  unavailable (fail-safe)
+- solid blue — Bondi CONNECTED, 2+ links active
+- solid amber — Bondi CONNECTED but link count unreadable, or account
+  OVERLIMIT
+- amber blinking — Bondi CONNECTING / AUTO_CONNECTING / LOGGING_IN
+- solid red — Bondi not connected (LOGGED_OUT / DISCONNECTING / UNKNOWN),
+  Bondi unreachable over SSH, or CONNECTED with 0 links
 - off — light unplugged, or HID write failed
 
-Status is read locally (`speedify_cli state` for the connection state,
-`speedify_cli stats 1` counting connections with `connected: true` for the
-active link count, TCP connect to 1.1.1.1:443 through the tunnel for
-internet). The daemon polls every 3s and only writes on change (blink
-period 1s). The light is NOT tested from pve1 (the second BlyncLight isn't
-plugged into pve1 — no Embrava device, no hidraw nodes); it plugs into the
-CW56-58 itself via microUSB, and the light test happens on the box after
-install.
+Bondi status is read over SSH (`speedify_cli state`, `speedify_cli stats 1`
+counting real uplinks). Trash data comes from the public ReCollect
+calendar API for El Dorado Disposal (area WC-4030, service 253 — the same
+source HA's `recollect_waste` integration uses; no HA token is stored on
+this box). It refreshes at most every 6 hours (plus once when the cached
+pickup day passes), retries failures after 30 minutes, caches in
+`/var/lib/blynclight/trash_cache.json`, and falls back to green when the
+data is stale or unavailable. Thursdays: weekly Garbage, alternating
+Recycling / Yarddebris. The daemon polls Bondi every 3s and only writes
+the light on change (blink period 1s). Read-only check without touching
+the light: `python3 /etc/blynclight/blynclight_status.py --check` (as
+root, with the service's environment).
 
 ## Build
 

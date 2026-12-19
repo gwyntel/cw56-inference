@@ -387,14 +387,18 @@ in
 
   ############ 燈:一盞 Blynclight 顯 Bondi 關之態 ############
   # 燈一留於 clockie 作車充狀態燈,本盒不碰;本盒僅燈二(Bondi 專用)。
-  # 燈號(Gwyneth 於 2026-12-10 確認,映 Bondi 之 Speedify):
-  #   綠恆亮 = Bondi 已連線,1 條鏈路啟用
+  # 燈號(Gwyneth 於 2026-12-10 確認,2026-12-19 增垃圾日閒置色,映 Bondi 之 Speedify):
+  #   黃恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運含回收(Recycling)
+  #   紫恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運不含回收(垃圾/庭院週)
+  #   綠恆亮 = Bondi 已連線,1 條鏈路啟用,但收運資料過期/取不到(失效安全)
   #   藍恆亮 = Bondi 已連線,2+ 條鏈路啟用
   #   琥珀恆亮 = Bondi 已連線但網際網路不通,或帳戶超量(OVERLIMIT),或鏈路數讀不到
   #   琥珀閃爍 = Bondi 連線中(connecting / auto-connecting / logging in)
   #   紅恆亮 = Bondi 未連線(logged out / disconnecting / unknown),或 Bondi 無回應(SSH 不通/鑰匙未備),或已連線但 0 條鏈路
   #   燈滅 = 燈未接上,或寫入 HID 失敗
-  # 狀態來源:經 SSH 至 Bondi(root@100.127.8.57)行 speedify_cli;鑰匙見 blynclight_status.py 頂之 TODO。
+  # 狀態來源:經 SSH 至 Bondi(root@100.127.8.57)行 speedify_cli;鑰匙見 blynclight_status.py 頂。
+  # 收運閒置色來源:ReCollect 公開日曆 API(El Dorado Disposal WC-4030,免認證,
+  # 與 HA recollect_waste 同源),6 小時刷新、快取於 /var/lib/blynclight,失效退回綠。
   # Embrava Blynclight Standard (2c0d:0001)、Plus(舊,2c0d:000c)、Plus(新,2c0d:0010) 及 Mini (21a7:1018)
   # 編號符號連結:/dev/blynclightN(依 hidraw 之序);服務以 VID/PID 自尋,勿寫死編號
   users.groups.blynclight = { };
@@ -430,6 +434,8 @@ in
       BONDI_USER = "root";
       BONDI_SSH_KEY = "/var/lib/blynclight/bondi_key";
       BONDI_SSH = "${pkgs.openssh}/bin/ssh";
+      RECOLLECT_PLACE_ID = "3E6C4786-E6FC-11E8-B864-D2D0B33ECFC0";
+      RECOLLECT_SERVICE_ID = "253";
     };
   };
 

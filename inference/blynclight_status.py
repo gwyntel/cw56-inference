@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # BlyncLight 狀態燈:讀取 Bondi 關(Speedify 黏合 VPN)之狀態,驅動一盞燈。
 # 單燈(Bondi 專用),燈一留於 clockie 作車充狀態燈,本盒不碰。
-# 燈號(Gwyneth 於 2026-12-10 確認):
-#   綠恆亮 = Bondi 已連線,1 條鏈路啟用
+# 燈號(Gwyneth 於 2026-12-10 確認,2026-12-19 增垃圾日閒置色):
+#   黃恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運含回收(Recycling)
+#   紫恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運不含回收(垃圾/庭院週)
+#   綠恆亮 = Bondi 已連線,1 條鏈路啟用,但收運資料過期/取不到(失效安全)
 #   藍恆亮 = Bondi 已連線,2+ 條鏈路啟用
 #   琥珀恆亮 = Bondi 已連線但網際網路不通,或帳戶超量(OVERLIMIT),或鏈路數讀不到
 #   琥珀閃爍 = Bondi 連線中(connecting / auto-connecting / logging in)
@@ -13,6 +15,11 @@
 #   speedify_cli stats 1      -> JSON 陣列串,取最後一 connection_stats 樣本中之真實上行數
 #   真實上行 = connected:true 且 adapter 非 speedify(虛擬隧道介面)且 connectionID 非 %proxy/%share
 #   (stats 含 %proxy/%share 之子連線與 speedify 虛擬介面,皆不計;stats 1 秒可吐多樣本,取最後一樣本,勿加總)
+# 收運來源(僅 1 條鏈路閒置色用,其餘狀態優先級不變):
+#   El Dorado Disposal 之 ReCollect 公開日曆 API(免認證,與 HA
+#   recollect_waste 整合同源;HA 感測器需在本盒存長效權杖,不取)。
+#   每 6 小時刷新一次,下次收運日已過則即時重取;失敗 30 分鐘後再試,
+#   快取存 STATE_DIR/trash_cache.json。資料過期/取不到時閒置色退回綠。
 # SSH 認證:
 #   本盒以 BONDI_SSH_KEY 之鑰匙 SSH 至 Bondi(root)。鑰匙已備妥(2026-12-10, Claire):
 #   /var/lib/blynclight/bondi_key;公鑰已入 Bondi 即時 authorized_keys 及
@@ -21,6 +28,7 @@
 #   byte0=0x00, byte1=R, byte2=B, byte3=G, byte4=0x08(亮)/0x09(滅),
 #   byte5=0x00, byte6=0x94, byte7=0xff, byte8=0x22
 # 每 3 秒輪詢一次,狀態改變才寫燈;閃爍以 1 秒為週期。
+import datetime
 import glob
 import json
 import os
@@ -28,6 +36,8 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 # 已知 Embrava 燈之 USB VID/PID(十六進字串,小寫):
 #   Standard 2c0d:0001、Plus(舊) 2c0d:000c、Plus(新,BLYNCUSB40S) 2c0d:0010、
@@ -83,12 +93,25 @@ BONDI_HOST = os.environ.get("BONDI_HOST", "100.127.8.57")
 BONDI_USER = os.environ.get("BONDI_USER", "root")
 BONDI_SSH_KEY = os.environ.get("BONDI_SSH_KEY", "/var/lib/blynclight/bondi_key")
 BONDI_SSH = os.environ.get("BONDI_SSH", "ssh")
-STATE_DIR = "/var/lib/blynclight"
+STATE_DIR = os.environ.get("BLYNCLIGHT_STATE_DIR", "/var/lib/blynclight")
 POLL_INTERVAL = 3.0
 BLINK_INTERVAL = 1.0
 
+# ReCollect(El Dorado Disposal,area WC-4030):place/service 見
+# workspace 之 recollect-el-dorado/README.md;環境變數可覆寫。
+RECOLLECT_PLACE_ID = os.environ.get(
+    "RECOLLECT_PLACE_ID", "3E6C4786-E6FC-11E8-B864-D2D0B33ECFC0")
+RECOLLECT_SERVICE_ID = os.environ.get("RECOLLECT_SERVICE_ID", "253")
+TRASH_REFRESH_SECONDS = 6 * 3600   # 禮貌輪詢:至多每日四次(+收運日翻頁一次)
+TRASH_RETRY_SECONDS = 30 * 60      # 取不到時之退避
+TRASH_CACHE_FILE = os.path.join(STATE_DIR, "trash_cache.json")
+# 收運種類(ReCollect flag name,去空白小寫後比對;bic 等非收運 flag 不計)
+PICKUP_TYPES = {"garbage", "recycling", "yarddebris"}
+
 # (R, B, G) —— 注意 HID 順序為 R、B、G,非 R、G、B
 GREEN = (0x00, 0x00, 0xFF)
+YELLOW = (0xFF, 0x00, 0xFF)   # R+G:下次收運含回收
+PURPLE = (0x80, 0xFF, 0x00)   # R(半)+B:下次收運不含回收
 BLUE = (0x00, 0xFF, 0x00)
 AMBER = (0xFF, 0x00, 0xA5)
 RED = (0xFF, 0x00, 0x00)
@@ -176,6 +199,118 @@ def bondi_active_links():
     return count
 
 
+def next_pickup(events, today):
+    """由 ReCollect events 取 today(含)之後最近一次收運。
+    回傳 (date, {types}) 或 None。假日等無收運 flag 之事件不計;
+    同日多事件之種類合併。收運日當天仍顯示該日(桶已推出)。"""
+    best_day = None
+    best_types = set()
+    for event in events or []:
+        try:
+            day = datetime.date.fromisoformat(event.get("day", ""))
+        except (ValueError, AttributeError):
+            continue
+        if day < today:
+            continue
+        types = set()
+        for flag in event.get("flags") or []:
+            name = "".join((flag.get("name") or "").split()).lower()
+            if name in PICKUP_TYPES:
+                types.add(name)
+        if not types:
+            continue
+        if best_day is None or day < best_day:
+            best_day, best_types = day, types
+        elif day == best_day:
+            best_types |= types
+    if best_day is None:
+        return None
+    return best_day, best_types
+
+
+def fetch_next_pickup(today):
+    """向 ReCollect 公開 API 取下次收運;失敗回傳 None。"""
+    after = today - datetime.timedelta(days=1)  # after 為排他,退一日含今日
+    before = today + datetime.timedelta(days=21)
+    url = (f"https://api.recollect.net/api/places/{RECOLLECT_PLACE_ID}"
+           f"/services/{RECOLLECT_SERVICE_ID}/events"
+           f"?after={after.isoformat()}&before={before.isoformat()}")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "cw56-blynclight/1.0 (trash idle color)"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.load(resp)
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    return next_pickup(payload.get("events"), today)
+
+
+# 收運快取:{day, types, fetched_at(wall epoch)};last_attempt 用 monotonic 退避
+_trash = {"loaded": False, "day": None, "types": set(),
+          "fetched_at": 0.0, "last_attempt": None, "logged": None}
+
+
+def _trash_load_cache():
+    _trash["loaded"] = True
+    try:
+        with open(TRASH_CACHE_FILE) as f:
+            cache = json.load(f)
+        _trash["day"] = datetime.date.fromisoformat(cache["day"])
+        _trash["types"] = {t for t in cache["types"] if t in PICKUP_TYPES}
+        _trash["fetched_at"] = float(cache["fetched_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # 無快取/快取壞:視同未取,下面即時重取
+
+
+def _trash_save_cache():
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = TRASH_CACHE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"day": _trash["day"].isoformat(),
+                       "types": sorted(_trash["types"]),
+                       "fetched_at": _trash["fetched_at"]}, f)
+        os.replace(tmp, TRASH_CACHE_FILE)
+    except OSError:
+        pass  # 存不下不礙事,記憶體快取仍在
+
+
+def trash_idle_color(today=None):
+    """1 條鏈路閒置色:下次收運含回收=黃,不含=紫,資料不可用=綠。
+    快取逾 6 小時、或下次收運日已過,方重取;失敗退避 30 分鐘,
+    其間沿用未過期之舊快取,舊快取亦過期則退回綠。"""
+    today = today or datetime.date.today()
+    if not _trash["loaded"]:
+        _trash_load_cache()
+    stale = (_trash["day"] is None or _trash["day"] < today
+             or time.time() - _trash["fetched_at"] >= TRASH_REFRESH_SECONDS)
+    if stale and (_trash["last_attempt"] is None
+                  or time.monotonic() - _trash["last_attempt"]
+                  >= TRASH_RETRY_SECONDS):
+        _trash["last_attempt"] = time.monotonic()
+        result = fetch_next_pickup(today)
+        if result is not None:
+            _trash["day"], _trash["types"] = result
+            _trash["fetched_at"] = time.time()
+            _trash_save_cache()
+        else:
+            print("blynclight: trash pickup fetch failed — "
+                  "keeping cache / fail-safe green", file=sys.stderr, flush=True)
+    if _trash["day"] is not None and _trash["day"] >= today and _trash["types"]:
+        color = YELLOW if "recycling" in _trash["types"] else PURPLE
+    else:
+        color = GREEN
+    logged = (_trash["day"], tuple(sorted(_trash["types"])), color)
+    if logged != _trash["logged"]:
+        _trash["logged"] = logged
+        name = {YELLOW: "yellow (recycling)", PURPLE: "purple (no recycling)",
+                GREEN: "green (trash data unavailable)"}[color]
+        print(f"blynclight: trash next pickup {_trash['day']} "
+              f"{sorted(_trash['types'])} — 1-link idle {name}",
+              file=sys.stderr, flush=True)
+    return color
+
+
 def decide():
     """回傳 (rgb, blink)；blink 為 True 時以 BLINK_INTERVAL 閃爍。"""
     state = bondi_state()
@@ -193,7 +328,7 @@ def decide():
     if links >= 2:
         return BLUE, False
     if links == 1:
-        return GREEN, False
+        return trash_idle_color(), False  # 閒置色:黃=回收週,紫=非回收週,綠=資料不可用
     return RED, False  # 已連線但 0 條鏈路,未黏合
 
 
@@ -230,4 +365,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--check" in sys.argv:
+        # 只讀檢查(不寫燈):Bondi 狀態/鏈路數/收運閒置色/最終決策
+        state = bondi_state()
+        links = bondi_active_links() if state == "CONNECTED" else None
+        color = trash_idle_color()
+        print(json.dumps({
+            "bondi_state": state, "active_links": links,
+            "trash_next_pickup": str(_trash["day"]),
+            "trash_types": sorted(_trash["types"]),
+            "trash_idle_rgb_rbg": color, "decide_rgb_rbg": decide()[0],
+        }))
+    else:
+        main()
