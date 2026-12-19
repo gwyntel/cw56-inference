@@ -36,7 +36,7 @@ in
   };
 
   # 備份子卷;重裝時安裝器留 @timemachine,故備份跨重裝不失(如 @models)。
-  # nofail:子卷未建之舊盒先啟系統,smbd 則因下之 requiresMountsFor 而不啟,免誤寫根子卷。
+  # nofail:子卷未建之舊盒先啟系統,smbd 則因下之 RequiresMountsFor 而不啟,免誤寫根子卷。
   fileSystems."${tmDir}" = {
     device = "/dev/disk/by-label/nixos";
     fsType = "btrfs";
@@ -50,8 +50,8 @@ in
 
   services.samba = {
     enable = true;
-    enableNmbd = false;       # 無 NetBIOS;macOS 以 Bonjour 發現,徑連 445
-    enableWinbindd = false;
+    nmbd.enable = false;       # 無 NetBIOS;macOS 以 Bonjour 發現,徑連 445
+    winbindd.enable = false;
     openFirewall = false;     # 其開 137/138/139 亦;下僅開 445
     settings = {
       global = {
@@ -94,7 +94,7 @@ in
   };
 
   # 子卷未掛則 smbd 不啟:免備份誤落根子卷(@),重裝即失。
-  systemd.services.samba-smbd.requiresMountsFor = [ tmDir ];
+  systemd.services.samba-smbd.unitConfig.RequiresMountsFor = [ tmDir ];
 
   # Bonjour 宣告:_smb 與 _adisk 同名並出,Requiem 方於「加入備份磁碟」見之。
   # adVF=0x82:0x02 為 SMB,0x80 為許 Time Machine。_adisk 之 9 埠乃虛位。
