@@ -2,9 +2,10 @@
 # BlyncLight 狀態燈:讀取 Bondi 關(Speedify 黏合 VPN)之狀態,驅動一盞燈。
 # 單燈(Bondi 專用),燈一留於 clockie 作車充狀態燈,本盒不碰。
 # 燈號(Gwyneth 於 2026-12-10 確認,2026-12-19 增垃圾日閒置色):
-#   黃恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運含回收(Recycling)
-#   紫恆亮 = Bondi 已連線,1 條鏈路啟用,且下次收運不含回收(垃圾/庭院週)
-#   綠恆亮 = Bondi 已連線,1 條鏈路啟用,但收運資料過期/取不到(失效安全)
+#   黃恆亮 = 週二/週三,Bondi 已連線,1 條鏈路啟用,且下次收運含回收(Recycling)
+#   紫恆亮 = 週二/週三,Bondi 已連線,1 條鏈路啟用,且下次收運不含回收(垃圾/庭院週)
+#   綠恆亮 = Bondi 已連線,1 條鏈路啟用(非週二/週三,或收運資料過期/取不到之失效安全)
+#   垃圾色僅週二/週三(America/Los_Angeles)顯示,其餘日子閒置色一律綠
 #   藍恆亮 = Bondi 已連線,2+ 條鏈路啟用
 #   琥珀恆亮 = Bondi 已連線但網際網路不通,或帳戶超量(OVERLIMIT),或鏈路數讀不到
 #   琥珀閃爍 = Bondi 連線中(connecting / auto-connecting / logging in)
@@ -107,6 +108,8 @@ TRASH_RETRY_SECONDS = 30 * 60      # 取不到時之退避
 TRASH_CACHE_FILE = os.path.join(STATE_DIR, "trash_cache.json")
 # 收運種類(ReCollect flag name,去空白小寫後比對;bic 等非收運 flag 不計)
 PICKUP_TYPES = {"garbage", "recycling", "yarddebris"}
+# 垃圾色顯示之星期(Python weekday:週一=0;週二=1,週三=2),收運日為週四
+TRASH_COLOR_WEEKDAYS = {1, 2}
 
 # (R, B, G) —— 注意 HID 順序為 R、B、G,非 R、G、B
 GREEN = (0x00, 0x00, 0xFF)
@@ -275,11 +278,21 @@ def _trash_save_cache():
         pass  # 存不下不礙事,記憶體快取仍在
 
 
+def local_today():
+    """America/Los_Angeles 之今日(盒上 timeZone 亦同,此處明示不靠系統設定)。"""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    except Exception:
+        return datetime.date.today()
+
+
 def trash_idle_color(today=None):
-    """1 條鏈路閒置色:下次收運含回收=黃,不含=紫,資料不可用=綠。
+    """1 條鏈路閒置色:僅週二/週三顯示垃圾色(下次收運含回收=黃,不含=紫),
+    其餘日子一律綠;資料不可用亦綠。每輪以當日日期重判,跨午夜自動翻色。
     快取逾 6 小時、或下次收運日已過,方重取;失敗退避 30 分鐘,
     其間沿用未過期之舊快取,舊快取亦過期則退回綠。"""
-    today = today or datetime.date.today()
+    today = today or local_today()
     if not _trash["loaded"]:
         _trash_load_cache()
     stale = (_trash["day"] is None or _trash["day"] < today
@@ -296,7 +309,9 @@ def trash_idle_color(today=None):
         else:
             print("blynclight: trash pickup fetch failed — "
                   "keeping cache / fail-safe green", file=sys.stderr, flush=True)
-    if _trash["day"] is not None and _trash["day"] >= today and _trash["types"]:
+    if today.weekday() not in TRASH_COLOR_WEEKDAYS:
+        color = GREEN  # 非週二/週三:不顯示垃圾色
+    elif _trash["day"] is not None and _trash["day"] >= today and _trash["types"]:
         color = YELLOW if "recycling" in _trash["types"] else PURPLE
     else:
         color = GREEN
@@ -304,7 +319,7 @@ def trash_idle_color(today=None):
     if logged != _trash["logged"]:
         _trash["logged"] = logged
         name = {YELLOW: "yellow (recycling)", PURPLE: "purple (no recycling)",
-                GREEN: "green (trash data unavailable)"}[color]
+                GREEN: "green (not Tue/Wed or trash data unavailable)"}[color]
         print(f"blynclight: trash next pickup {_trash['day']} "
               f"{sorted(_trash['types'])} — 1-link idle {name}",
               file=sys.stderr, flush=True)
@@ -328,7 +343,7 @@ def decide():
     if links >= 2:
         return BLUE, False
     if links == 1:
-        return trash_idle_color(), False  # 閒置色:黃=回收週,紫=非回收週,綠=資料不可用
+        return trash_idle_color(), False  # 閒置色:週二/三黃=回收週,紫=非回收週;其餘日/資料不可用=綠
     return RED, False  # 已連線但 0 條鏈路,未黏合
 
 

@@ -399,6 +399,7 @@ in
   # 狀態來源:經 SSH 至 Bondi(root@100.127.8.57)行 speedify_cli;鑰匙見 blynclight_status.py 頂。
   # 收運閒置色來源:ReCollect 公開日曆 API(El Dorado Disposal WC-4030,免認證,
   # 與 HA recollect_waste 同源),6 小時刷新、快取於 /var/lib/blynclight,失效退回綠。
+  # 垃圾色僅週二/週三顯示,其餘日子 1 鏈路閒置色為綠。
   # Embrava Blynclight Standard (2c0d:0001)、Plus(舊,2c0d:000c)、Plus(新,2c0d:0010) 及 Mini (21a7:1018)
   # 編號符號連結:/dev/blynclightN(依 hidraw 之序);服務以 VID/PID 自尋,勿寫死編號
   users.groups.blynclight = { };

@@ -115,12 +115,13 @@ Single light (found by USB VID/PID, e.g. `/dev/blynclight4`), mirroring the
 Bondi gateway's Speedify bonding state. Mapping confirmed by Gwyneth
 2026-12-10, trash-day idle colors added 2026-12-19:
 
-- solid yellow — Bondi CONNECTED, 1 link active, next trash pickup
-  includes Recycling
-- solid purple — Bondi CONNECTED, 1 link active, next trash pickup does
-  not include Recycling (garbage/yard-debris week)
-- solid green — Bondi CONNECTED, 1 link active, trash data stale or
-  unavailable (fail-safe)
+- solid yellow — Tue/Wed only, Bondi CONNECTED, 1 link active, next
+  trash pickup includes Recycling
+- solid purple — Tue/Wed only, Bondi CONNECTED, 1 link active, next
+  trash pickup does not include Recycling (garbage/yard-debris week)
+- solid green — Bondi CONNECTED, 1 link active, any other day, or trash
+  data stale/unavailable (fail-safe). Trash colors show Tuesday and
+  Wednesday only (America/Los_Angeles; pickup is Thursday)
 - solid blue — Bondi CONNECTED, 2+ links active
 - solid amber — Bondi CONNECTED but link count unreadable, or account
   OVERLIMIT
