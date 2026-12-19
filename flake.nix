@@ -6,7 +6,7 @@
   outputs = { self, nixpkgs }: {
     nixosConfigurations.inference = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
-      modules = [ ./inference/configuration.nix ];
+      modules = [ ./inference/configuration.nix ./inference/timemachine.nix ];
     };
 
     nixosConfigurations.installer = nixpkgs.lib.nixosSystem {

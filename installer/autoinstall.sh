@@ -4,9 +4,9 @@
 #   盤一:ESP 一G(條帶之外,可引導)+ 餘為數據分區。
 #   盤二:全為數據分區。
 #   兩數據分區合為一 btrfs,數據 raid0、元數據 raid1,標 nixos,約 2T。
-#   子卷 @ 為根,@models 為模型(/var/lib/models)。
+#   子卷 @ 為根,@models 為模型(/var/lib/models),@timemachine 為備份(/srv/timemachine)。
 #   單盤時亦同佈局(單設備 btrfs),無條帶。
-# 重裝時若已有 nixos 之 btrfs 且含 @models,則留 @models(護模型),僅重建 @。
+# 重裝時若已有 nixos 之 btrfs 且含 @models/@timemachine,則留之(護模型與備份),僅重建 @。
 # 條帶化之代價:任一盤壞則全卷失;然系統可由 ISO 重裝,模型可重下,故為可受之家用取捨。
 # 安全性:此棒以 USB 啟則抹所啟機器之內置盤;復啟亦重裝,故勿留棒於機。@models 留之,僅重建 @。
 # 復裝:徑啟此棒即重裝,無須鍵盤亦無須參數。
@@ -155,6 +155,7 @@ log "data partitions: ${DATA_PARTS[*]}"
 # --- 3b. 條帶卷:已有 nixos 之 btrfs 且含 @models,則留之,僅重建 @;否則新建 ---
 # (分區已重劃,故舊 btrfs 之分區若在,必為新分區表所指之同一位置;blkid 以標籤認之)
 KEEP_MODELS=0
+KEEP_TM=0
 REUSE_OK=0
 if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs" ] \
    && [ "$(blkid -s LABEL -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "nixos" ]; then
@@ -165,19 +166,25 @@ if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs
     log "keeping existing @models subvolume (models survive reinstall)"
     KEEP_MODELS=1
   fi
+  if [ -d /run/btrfs-top/@timemachine ]; then
+    log "keeping existing @timemachine subvolume (Time Machine backups survive reinstall)"
+    KEEP_TM=1
+  fi
   if [ -d /run/btrfs-top/@ ]; then
     log "deleting old @ (root) subvolume"
     if delete_subvol_tree /run/btrfs-top @; then
       REUSE_OK=1
-    elif [ "$KEEP_MODELS" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@models 2>/dev/null)" ]; then
-      # @ 刪不得,且 @models 已有模型:勿抹卷,明敗以護模型
-      die "cannot delete old @ subvolume and @models has models — refusing to wipe (see log)"
+    elif { [ "$KEEP_MODELS" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@models 2>/dev/null)" ]; } \
+      || { [ "$KEEP_TM" = 1 ] && [ -n "$(ls -A /run/btrfs-top/@timemachine 2>/dev/null)" ]; }; then
+      # @ 刪不得,且 @models 有模型或 @timemachine 有備份:勿抹卷,明敗以護之(備份尤不可失)
+      die "cannot delete old @ subvolume and @models/@timemachine is non-empty — refusing to wipe (see log)"
     else
-      # @ 刪不得,然 @models 空無模型:棄舊卷重建之,模型可重下
-      log "@ cannot be deleted and @models is empty — wiping volume and recreating"
+      # @ 刪不得,然 @models 與 @timemachine 皆空:棄舊卷重建之,無所失
+      log "@ cannot be deleted and @models/@timemachine are empty — wiping volume and recreating"
       umount /run/btrfs-top
       rmdir /run/btrfs-top 2>/dev/null || true
       KEEP_MODELS=0
+      KEEP_TM=0
       REUSE_OK=0
     fi
   else
@@ -185,6 +192,7 @@ if [ "$(blkid -s TYPE -o value "${DATA_PARTS[0]}" 2>/dev/null || true)" = "btrfs
   fi
   if [ "$REUSE_OK" = 1 ]; then
     [ "$KEEP_MODELS" = 0 ] && btrfs subvolume create /run/btrfs-top/@models
+    [ "$KEEP_TM" = 0 ] && btrfs subvolume create /run/btrfs-top/@timemachine
     btrfs subvolume create /run/btrfs-top/@
     sync
     umount /run/btrfs-top
@@ -208,11 +216,12 @@ if [ "$REUSE_OK" = 0 ]; then
   mount -t btrfs -o subvolid=5 "${DATA_PARTS[0]}" /run/btrfs-top
   btrfs subvolume create /run/btrfs-top/@
   btrfs subvolume create /run/btrfs-top/@models
+  btrfs subvolume create /run/btrfs-top/@timemachine
   sync
   umount /run/btrfs-top
   rmdir /run/btrfs-top 2>/dev/null || true
 fi
-log "btrfs volume ready (label nixos; @models kept: $KEEP_MODELS)"
+log "btrfs volume ready (label nixos; @models kept: $KEEP_MODELS; @timemachine kept: $KEEP_TM)"
 
 # --- 4. 裝系統:閉環預製,不需網絡(nixos-install 恒裝於 /mnt) ---
 mount -t btrfs -o subvol=@ /dev/disk/by-label/nixos /mnt
